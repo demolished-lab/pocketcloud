@@ -274,6 +274,8 @@ class WorkerStore:
         session: Session,
         event: Mapping[str, Any],
         payload: Mapping[str, Any],
+        *,
+        exclude_assignment_id: str | None = None,
     ) -> None:
         """Require a durable supersession decision before a replacement runs.
 
@@ -287,13 +289,36 @@ class WorkerStore:
         job_id = str(payload["job_id"])
         assignment_id = str(payload["assignment_id"])
         lease_id = str(payload["lease_id"])
+        epoch_conditions = [
+            WorkerAttempt.job_id == job_id,
+            WorkerAttempt.worker_id == self.worker_device_id,
+        ]
+        if exclude_assignment_id is not None:
+            epoch_conditions.append(
+                WorkerAttempt.assignment_id != exclude_assignment_id
+            )
+        highest_observed_epoch = int(
+            session.scalar(
+                select(func.max(WorkerAttempt.lease_epoch)).where(
+                    *epoch_conditions
+                )
+            )
+            or 0
+        )
+        if lease_epoch <= highest_observed_epoch:
+            raise WorkerStoreError("assignment_epoch_not_newer")
+        prior_conditions = [
+            WorkerAttempt.job_id == job_id,
+            WorkerAttempt.worker_id == self.worker_device_id,
+            WorkerAttempt.lease_epoch < lease_epoch,
+        ]
+        if exclude_assignment_id is not None:
+            prior_conditions.append(
+                WorkerAttempt.assignment_id != exclude_assignment_id
+            )
         prior_attempts = list(
             session.scalars(
-                select(WorkerAttempt).where(
-                    WorkerAttempt.job_id == job_id,
-                    WorkerAttempt.worker_id == self.worker_device_id,
-                    WorkerAttempt.lease_epoch < lease_epoch,
-                )
+                select(WorkerAttempt).where(*prior_conditions)
             )
         )
         if any(attempt.status != "needs_reconciliation" for attempt in prior_attempts):
@@ -321,8 +346,41 @@ class WorkerStore:
             or reconciliation_payload.get("new_lease_id") != lease_id
             or reconciliation_payload.get("new_lease_epoch") != lease_epoch
             or reconciliation_payload.get("decision") != "retry_with_new_epoch"
+            or reconciliation_payload.get("reason")
+            not in {"lease_expired", "failover", "uncertain_previous_attempt"}
         ):
             raise WorkerStoreError("reconciliation_decision_invalid")
+        if prior_attempts:
+            previous_attempt = max(
+                prior_attempts,
+                key=lambda attempt: int(attempt.lease_epoch),
+            )
+            if (
+                reconciliation_payload.get("previous_assignment_id")
+                != previous_attempt.assignment_id
+                or reconciliation_payload.get("previous_worker_id")
+                != self.worker_device_id
+                or reconciliation_payload.get("previous_lease_id")
+                != previous_attempt.lease_id
+                or reconciliation_payload.get("previous_lease_epoch")
+                != previous_attempt.lease_epoch
+            ):
+                raise WorkerStoreError("reconciliation_previous_attempt_mismatch")
+        if reconciliation_payload.get("reason") == "lease_expired":
+            expiry_event_id = reconciliation_payload.get("expiry_event_id")
+            if not isinstance(expiry_event_id, str) or not expiry_event_id:
+                raise WorkerStoreError("reconciliation_expiry_event_missing")
+            expiry = session.get(DomainEvent, expiry_event_id)
+            if (
+                expiry is None
+                or expiry.event_type != "assignment.expired"
+                or expiry.aggregate_id
+                != reconciliation_payload.get("previous_assignment_id")
+                or expiry.aggregate_version
+                != reconciliation_payload.get("previous_lease_epoch")
+                or session.get(EventInbox, expiry_event_id) is None
+            ):
+                raise WorkerStoreError("reconciliation_expiry_not_applied")
 
     def execute_assignment(
         self,
@@ -364,6 +422,30 @@ class WorkerStore:
             details = self._assignment_details(session, assignment)
             if details is None:
                 raise WorkerStoreError("assignment_payload_unavailable")
+            if int(assignment.lease_epoch) > 1:
+                issued_event = session.scalar(
+                    select(DomainEvent).where(
+                        DomainEvent.event_type == "assignment.issued",
+                        DomainEvent.aggregate_id == assignment.id,
+                        DomainEvent.aggregate_version == assignment.lease_epoch,
+                    )
+                )
+                if issued_event is None:
+                    raise WorkerStoreError("replacement_requires_reconciliation")
+                try:
+                    issued_payload = json.loads(issued_event.payload_json)
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise WorkerStoreError(
+                        "reconciliation_decision_invalid"
+                    ) from exc
+                if not isinstance(issued_payload, dict):
+                    raise WorkerStoreError("reconciliation_decision_invalid")
+                self._require_applied_reconciliation(
+                    session,
+                    {"origin_device_id": issued_event.origin_device_id},
+                    issued_payload,
+                    exclude_assignment_id=assignment.id,
+                )
             handler_id = details["handler_id"]
             payload_copy = dict(details["payload"])
             claimed = session.execute(
@@ -861,11 +943,14 @@ class WorkerStore:
             "job_id",
             "assignment_id",
             "worker_id",
+            "previous_assignment_id",
             "previous_worker_id",
             "previous_lease_id",
             "previous_lease_epoch",
+            "expiry_event_id",
             "new_lease_id",
             "new_lease_epoch",
+            "reason",
             "decision",
         }
         if not isinstance(payload, dict) or not required.issubset(payload):
@@ -897,8 +982,11 @@ class WorkerStore:
             except ValueError as exc:
                 raise WorkerStoreError(str(exc)) from exc
             previous_worker_id = payload["previous_worker_id"]
+            previous_assignment_id = payload["previous_assignment_id"]
             previous_lease_id = payload["previous_lease_id"]
             previous_epoch = payload["previous_lease_epoch"]
+            expiry_event_id = payload["expiry_event_id"]
+            reason = payload["reason"]
             new_lease_id = payload["new_lease_id"]
             if (
                 isinstance(previous_epoch, bool)
@@ -907,32 +995,59 @@ class WorkerStore:
                 or new_epoch <= previous_epoch
                 or not isinstance(new_lease_id, str)
                 or not new_lease_id
+                or not isinstance(previous_assignment_id, str)
+                or not previous_assignment_id
+                or reason
+                not in {"lease_expired", "failover", "uncertain_previous_attempt"}
             ):
                 raise WorkerStoreError("invalid_reconciliation_lease_epoch")
-            if (
-                previous_worker_id == self.worker_device_id
-                and isinstance(previous_lease_id, str)
-            ):
+            if reason == "lease_expired":
+                if (
+                    not isinstance(expiry_event_id, str)
+                    or not expiry_event_id
+                    or session.get(EventInbox, expiry_event_id) is None
+                ):
+                    raise WorkerStoreError("reconciliation_expiry_not_applied")
+                expiry = session.get(DomainEvent, expiry_event_id)
+                if (
+                    expiry is None
+                    or expiry.event_type != "assignment.expired"
+                    or expiry.aggregate_id != previous_assignment_id
+                    or expiry.aggregate_version != previous_epoch
+                ):
+                    raise WorkerStoreError("reconciliation_expiry_not_applied")
+            if previous_worker_id == self.worker_device_id:
+                if not isinstance(previous_lease_id, str) or not previous_lease_id:
+                    raise WorkerStoreError(
+                        "reconciliation_previous_attempt_mismatch"
+                    )
                 previous = session.scalar(
                     select(JobAssignment).where(
+                        JobAssignment.id == previous_assignment_id,
                         JobAssignment.worker_id == self.worker_device_id,
                         JobAssignment.lease_id == previous_lease_id,
                         JobAssignment.lease_epoch == previous_epoch,
                     )
                 )
-                if previous is not None:
-                    previous.status = "expired"
-                    previous.completed_at = timestamp
-                    previous_attempt = session.scalar(
-                        select(WorkerAttempt).where(
-                            WorkerAttempt.assignment_id == previous.id,
-                            WorkerAttempt.worker_id == self.worker_device_id,
-                        )
+                if previous is None:
+                    raise WorkerStoreError(
+                        "reconciliation_previous_attempt_mismatch"
                     )
-                    if previous_attempt is not None:
-                        previous_attempt.status = "needs_reconciliation"
-                        previous_attempt.error_code = "authority_reconciled_assignment"
-                        previous_attempt.updated_at = timestamp
+                previous.status = "expired"
+                previous.completed_at = timestamp
+                previous_attempt = session.scalar(
+                    select(WorkerAttempt).where(
+                        WorkerAttempt.assignment_id == previous.id,
+                        WorkerAttempt.worker_id == self.worker_device_id,
+                    )
+                )
+                if previous_attempt is None:
+                    raise WorkerStoreError(
+                        "reconciliation_previous_attempt_mismatch"
+                    )
+                previous_attempt.status = "needs_reconciliation"
+                previous_attempt.error_code = "authority_reconciled_assignment"
+                previous_attempt.updated_at = timestamp
             self._store_remote_event(session, event, timestamp)
         return {"accepted": True, "duplicate": False}
 

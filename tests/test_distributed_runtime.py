@@ -565,11 +565,11 @@ class DistributedRuntimeTests(unittest.TestCase):
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
-            lease_seconds=1,
+            lease_seconds=60,
         )
         self.worker.store.accept_assignment(first["body"])
         self.assertTrue(
-            self.authority.store.expire_lease(job_id, now=issued + timedelta(seconds=5))
+            self.authority.store.expire_lease(job_id, now=issued + timedelta(seconds=120))
         )
         second = self.authority.issue_assignment(
             session_id=self.session_id,
@@ -577,7 +577,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             worker_id=self.worker_id,
             lease_seconds=60,
             allow_reconciliation=True,
-            now=issued + timedelta(seconds=5),
+            now=issued + timedelta(seconds=120),
         )
         self.assertEqual(second["body"]["payload"]["lease_epoch"], 2)
         with self.authority_factory() as session:
@@ -1645,6 +1645,32 @@ class DistributedRuntimeTests(unittest.TestCase):
         self.assertTrue(created)
         self.assertEqual(self.authority.store.job_state(job_id)["status"], "pending")
 
+    def test_event_pull_rejects_an_inconsistent_envelope_kind(self) -> None:
+        job_id = self._schedule("distributed:event-pull-kind")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        self.worker.store.accept_assignment(assignment["body"])
+        with self.assertRaisesRegex(ValueError, "envelope_kind_mismatch"):
+            self.worker.pending_event_envelopes(
+                session_id=self.session_id,
+                kind="assignment",
+                event_types=("assignment.received",),
+            )
+        with self.assertRaisesRegex(
+            ValueError,
+            "event_types_must_share_envelope_kind",
+        ):
+            self.worker.pending_event_envelopes(
+                session_id=self.session_id,
+                event_types=(
+                    "assignment.issued",
+                    "assignment.received",
+                ),
+            )
+
     def test_filtered_cold_outbox_cannot_skip_an_earlier_routable_event(
         self,
     ) -> None:
@@ -1797,6 +1823,97 @@ class DistributedRuntimeTests(unittest.TestCase):
             ],
         )
 
+        self.assertTrue(self.worker.apply_authority_event(expiry)["accepted"])
+        self.assertTrue(
+            self.worker.apply_authority_event(reconciliation)["accepted"]
+        )
+        calls: list[str] = []
+        accepted = self.worker.accept_assignment(
+            replacement,
+            self._executor(calls),
+        )
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(len(calls), 1)
+
+    def test_rotated_session_preserves_expiry_reconciliation_replacement_order(
+        self,
+    ) -> None:
+        rotated_session_id = establish_session_pair(
+            self.authority_factory,
+            self.worker_factory,
+            authority_device_id=self.authority_id,
+            authority_name="Test Phone",
+            worker_device_id=self.worker_id,
+            worker_name="Test Laptop",
+            authority_handlers=("self_test.v1",),
+            worker_handlers=("self_test.v1",),
+        )
+        self.assertNotEqual(rotated_session_id, self.session_id)
+        job_id = self._schedule("distributed:rotated-session")
+        issued = datetime.now(UTC)
+        first = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            lease_seconds=1,
+            now=issued,
+        )
+        self.worker.store.accept_assignment(first["body"])
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(first["body"]["event_id"]),
+        )
+        self.assertTrue(
+            self.authority.store.expire_lease(
+                job_id,
+                now=issued + timedelta(seconds=5),
+            )
+        )
+        replacement = self.authority.issue_assignment(
+            session_id=rotated_session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            lease_seconds=60,
+            allow_reconciliation=True,
+            now=issued + timedelta(seconds=5),
+        )
+
+        expiry = self.authority.pending_event_envelopes(
+            session_id=rotated_session_id,
+            limit=1,
+        )[0]
+        self.assertEqual(expiry["body"]["event_type"], "assignment.expired")
+        self.authority.confirm_event_published(
+            rotated_session_id,
+            str(expiry["body"]["event_id"]),
+        )
+        reconciliation = self.authority.pending_event_envelopes(
+            session_id=rotated_session_id,
+            limit=1,
+        )[0]
+        self.assertEqual(
+            reconciliation["body"]["event_type"], "assignment.reconciled"
+        )
+        self.authority.confirm_event_published(
+            rotated_session_id,
+            str(reconciliation["body"]["event_id"]),
+        )
+        pending_replacement = self.authority.pending_assignment_envelopes(
+            session_id=rotated_session_id
+        )
+        self.assertEqual(pending_replacement, [replacement])
+
+        ordered = [expiry, reconciliation, replacement]
+        self.assertEqual(
+            [int(envelope["sequence"]) for envelope in ordered],
+            [1, 2, 3],
+        )
+        self.assertEqual(
+            [int(envelope["body"]["origin_sequence"]) for envelope in ordered],
+            sorted(
+                int(envelope["body"]["origin_sequence"]) for envelope in ordered
+            ),
+        )
         self.assertTrue(self.worker.apply_authority_event(expiry)["accepted"])
         self.assertTrue(
             self.worker.apply_authority_event(reconciliation)["accepted"]

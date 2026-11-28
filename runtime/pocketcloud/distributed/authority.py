@@ -409,6 +409,12 @@ class AuthorityStore:
             previous_lease_id = distributed.lease_id
             previous_lease_epoch = distributed.lease_epoch
             previous_worker_id = distributed.assigned_worker_id
+            previous_assignment_id = distributed.assignment_id
+            previous_assignment = (
+                session.get(JobAssignment, previous_assignment_id)
+                if previous_assignment_id
+                else None
+            )
             if distributed.status in {"assigned", "running"}:
                 if not distributed.lease_expires_at:
                     raise AuthorityError("job_already_assigned")
@@ -418,16 +424,23 @@ class AuthorityStore:
             if distributed.status not in {"pending", "needs_reconciliation"}:
                 raise AuthorityError("job_not_assignable")
             reconciliation_required = distributed.status == "needs_reconciliation"
+            previous_expiry_event = None
             if reconciliation_required:
-                previous_assignment = session.get(
-                    JobAssignment, distributed.assignment_id
-                )
-                if previous_assignment is not None:
-                    previous_assignment.status = "expired"
+                if (
+                    previous_assignment is None
+                    or not previous_assignment_id
+                    or not isinstance(previous_lease_id, str)
+                    or not previous_lease_id
+                    or isinstance(previous_lease_epoch, bool)
+                    or not isinstance(previous_lease_epoch, int)
+                    or previous_lease_epoch < 1
+                ):
+                    raise AuthorityError("reconciliation_context_missing")
+                previous_assignment.status = "expired"
                 previous_attempts = list(
                     session.scalars(
                         select(WorkerAttempt).where(
-                            WorkerAttempt.assignment_id == distributed.assignment_id,
+                            WorkerAttempt.assignment_id == previous_assignment_id,
                             WorkerAttempt.worker_id == previous_worker_id,
                         )
                     )
@@ -436,6 +449,14 @@ class AuthorityStore:
                     previous_attempt.status = "needs_reconciliation"
                     previous_attempt.error_code = "authority_reconciled_assignment"
                     previous_attempt.updated_at = timestamp
+                previous_expiry_event = session.scalar(
+                    select(DomainEvent).where(
+                        DomainEvent.origin_device_id == self.authority_device_id,
+                        DomainEvent.event_type == "assignment.expired",
+                        DomainEvent.aggregate_id == previous_assignment_id,
+                        DomainEvent.aggregate_version == previous_lease_epoch,
+                    )
+                )
             capability = session.get(WorkerCapability, worker_id)
             if capability is None or capability.expires_at <= timestamp:
                 raise AuthorityError("worker_capability_unavailable")
@@ -518,6 +539,49 @@ class AuthorityStore:
             job.updated_at = timestamp
             session.add(assignment)
             if reconciliation_required:
+                if (
+                    previous_expiry_event is not None
+                    and previous_worker_id == worker_id
+                ):
+                    # If connectivity rotated to a new session while the old
+                    # lease was active, carry the exact expiry event onto that
+                    # session before the reconciliation decision. The worker
+                    # must observe expiry, reconciliation, and replacement in
+                    # one origin-ordered causal chain.
+                    expiry_body = event_body(
+                        {
+                            "event_id": previous_expiry_event.event_id,
+                            "origin_device_id": previous_expiry_event.origin_device_id,
+                            "origin_sequence": previous_expiry_event.origin_sequence,
+                            "event_type": previous_expiry_event.event_type,
+                            "aggregate_id": previous_expiry_event.aggregate_id,
+                            "aggregate_version": previous_expiry_event.aggregate_version,
+                            "payload": json.loads(previous_expiry_event.payload_json),
+                            "created_at": previous_expiry_event.created_at,
+                            "checksum_sha256": previous_expiry_event.checksum_sha256,
+                        }
+                    )
+                    self.sessions.sign_persisted_in_session(
+                        session,
+                        session_id=session_id,
+                        kind="event",
+                        body=expiry_body,
+                        event_id=str(previous_expiry_event.event_id),
+                        recipient_device_id=worker_id,
+                        sent_at=_epoch(timestamp),
+                    )
+                reason = (
+                    "lease_expired"
+                    if (
+                        previous_expiry_event is not None
+                        and previous_worker_id == worker_id
+                    )
+                    else (
+                        "failover"
+                        if previous_worker_id != worker_id
+                        else "uncertain_previous_attempt"
+                    )
+                )
                 reconciliation_event = append_event(
                     session,
                     origin_device_id=self.authority_device_id,
@@ -528,11 +592,18 @@ class AuthorityStore:
                         "job_id": job_id,
                         "assignment_id": assignment_id,
                         "worker_id": worker_id,
+                        "previous_assignment_id": previous_assignment_id,
                         "previous_worker_id": previous_worker_id,
                         "previous_lease_id": previous_lease_id,
                         "previous_lease_epoch": previous_lease_epoch,
+                        "expiry_event_id": (
+                            str(previous_expiry_event.event_id)
+                            if previous_expiry_event is not None
+                            else None
+                        ),
                         "new_lease_id": lease_id,
                         "new_lease_epoch": epoch,
+                        "reason": reason,
                         "decision": "retry_with_new_epoch",
                     },
                     now=timestamp,

@@ -66,6 +66,25 @@ def _event_recipient(
     return None
 
 
+def _validate_event_pull_kind(
+    kind: str,
+    event_types: tuple[str, ...] | None,
+) -> None:
+    """Validate that a filtered event pull cannot request the wrong kind."""
+    if kind not in {"event", "assignment"}:
+        raise ValueError("invalid_envelope_kind")
+    if event_types is None:
+        return
+    expected_kinds = {
+        "assignment" if event_type == "assignment.issued" else "event"
+        for event_type in event_types
+    }
+    if len(expected_kinds) != 1:
+        raise ValueError("event_types_must_share_envelope_kind")
+    if kind not in expected_kinds:
+        raise ValueError("envelope_kind_mismatch")
+
+
 def _sign_pending_local_events(
     factory: sessionmaker[Session],
     sessions: SessionManager,
@@ -137,6 +156,16 @@ def _sign_pending_local_events(
             )
             if recipient != peer_device_id:
                 continue
+            derived_kind = (
+                "assignment"
+                if event.event_type == "assignment.issued"
+                else "event"
+            )
+            if derived_kind != kind:
+                # The session stream is ordered across envelope kinds too. Do
+                # not expose a later assignment around an earlier event (or
+                # vice versa).
+                break
             if event_types is not None and event.event_type not in event_types:
                 # Do not bypass an earlier event merely because the caller
                 # asked for a different type. The caller must drain the stream
@@ -151,11 +180,7 @@ def _sign_pending_local_events(
                 sessions.sign_persisted_in_session(
                     session,
                     session_id=session_id,
-                    kind=(
-                        "assignment"
-                        if event_document["event_type"] == "assignment.issued"
-                        else kind
-                    ),
+                    kind=kind,
                     body=event_document,
                     event_id=str(event_document["event_id"]),
                     recipient_device_id=peer_device_id,
@@ -286,6 +311,7 @@ class AuthorityNode:
         limit: int = 100,
         event_types: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
+        _validate_event_pull_kind(kind, event_types)
         peer_device_id = self.sessions.session_peer_device_id(
             session_id,
             expected_role="worker",
@@ -368,6 +394,7 @@ class WorkerNode:
         limit: int = 100,
         event_types: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
+        _validate_event_pull_kind(kind, event_types)
         peer_device_id = self.sessions.session_peer_device_id(
             session_id,
             expected_role="authority",
