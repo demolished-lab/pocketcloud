@@ -5,6 +5,8 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from sqlalchemy.engine import URL
+
 
 DEFAULT_MAX_DATABASE_BYTES = 64 * 1024 * 1024
 DEFAULT_MIN_FREE_BYTES = 8 * 1024 * 1024
@@ -23,8 +25,8 @@ class Settings:
         return self.data_dir / "pocketcloud.sqlite3"
 
     @property
-    def database_url(self) -> str:
-        return f"sqlite:///{self.database_path.as_posix()}"
+    def database_url(self) -> URL:
+        return URL.create("sqlite", database=str(self.database_path))
 
 
 def _positive_int(name: str, default: int, *, allow_zero: bool = False) -> int:

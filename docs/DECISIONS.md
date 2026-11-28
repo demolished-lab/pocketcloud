@@ -55,3 +55,43 @@
 ## D-014 — Stage 3 remains gated by Stage 2 device evidence
 
 **Status:** Accepted. `docs/STAGE_3_PLAN.md` is preparation only. Do not implement resource admission/yielding or claim the Stage 3 gate until Stage 2 lifecycle behavior has been tested on the actual phone and target Android/Termux versions are known. Numeric thresholds require device evidence, and no missing signal may be fabricated as healthy.
+
+## D-015 — One canonical phone runtime owns distributed state
+
+**Status:** Accepted for the distributed vertical slice. The Termux Python runtime remains the single canonical owner of phone-side desired state, assignments, leases, attempts, events, and acknowledgements. The native Android application is a control-centre client and visible lifecycle supervisor, not a second authority or a second database owner. A future change that moves authority into the native application requires a new decision and migration plan.
+
+## D-016 — Durable sessions, fenced leases, and explicit reconciliation
+
+**Status:** Accepted and implemented in the platform-neutral host slice. Paired peers use directional HMAC session credentials, monotonic per-direction sequences, and a durable replay ledger. Every assignment has a lease ID and monotonically increasing fencing epoch. A stale epoch cannot commit a result. Uncertain interrupted work is quarantined as `needs_reconciliation`; it is not replayed blindly. Delivery remains at-least-once and never claims universal exactly-once effects.
+
+## D-017 — Android autonomy is bounded by Android
+
+**Status:** Accepted. PocketCloud may recover automatically after ordinary process, network, or runtime interruption when Android permits it, but it must not claim to defeat user force-stop, OEM termination, or universal uptime. The phone remains authoritative and preserves pending work when no worker is available. Physical lifecycle evidence is still required before device claims.
+
+## D-018 — The Windows worker is a separate portable runtime
+
+**Status:** Accepted and implemented in the initial vertical slice. `pocketcloud_worker` is separate from the short-lived pairing host and from the POSIX phone CLI. It owns a local database, publishes truthful versioned capability snapshots, executes only registered handlers, persists receipt before execution and result before reporting, and never exposes arbitrary remote shell execution.
+
+## D-019 — Distributed protocol and transport are separate layers
+
+**Status:** Accepted. Versioned envelopes provide canonical serialization, peer/session authentication, replay detection, and event identity. A production LAN transport must additionally provide confidentiality through TLS or an equivalent protected local channel. Host fault tests may exercise the protocol directly, but they do not establish encrypted real-LAN interoperability or physical phone/laptop behavior.
+
+## D-020 — Raw directional session keys with future OS-keystore hardening
+
+**Status:** Accepted and implemented in the host slice. Each device stores its own raw random directional HMAC key and uses those bytes directly as the key. Persisting only a digest and using that digest as the HMAC key would not protect the signing key from a database disclosure. The device database is local and permission-protected; moving session keys into an Android Keystore or equivalent OS-backed store remains required before a production Android release.
+
+## D-021 — Assignment state, event, and exact envelope are one transaction
+
+**Status:** Accepted and implemented. An issued lease, its domain event, and its exact persisted session envelope commit together. A failure may not leave an assignment event that recovery later sends with the wrong envelope kind. Session replay identity covers the complete authenticated envelope, not only the body, so sequence reuse with a different kind or timestamp is rejected.
+
+## D-022 — Assignment aggregates use lease generations; origin sequences order events
+
+**Status:** Accepted and implemented. Assignment lifecycle events use the assignment ID as aggregate ID and the fencing lease epoch as aggregate version. Receivers bind that metadata to the event payload and current lease. The separate origin sequence is monotonic per sending device and is the event-ordering sequence; it is not a second lease counter.
+
+## D-023 — Uncertainty, expiry, reconciliation, and checkpoints fail closed
+
+**Status:** Accepted and implemented. Stage 1 startup reconciliation does not resurrect distributed pending work. Lease expiry first persists `needs_reconciliation`; a replacement requires an explicit reconciliation decision and a higher epoch. Expiry/reconciliation quarantine the worker attempt, a stale executor cannot overwrite that quarantine, heartbeat extends the worker-local lease, and checkpoint sequences must be contiguous.
+
+## D-024 — SQLite write intent is explicit
+
+**Status:** Accepted and implemented. Read-only SQLAlchemy sessions use deferred transactions and may remain concurrent. Explicit write transactions acquire SQLite's writer reservation before their first read, preventing the read-then-write upgrade deadlock that SQLite cannot resolve with its busy timeout. The shared database remains device-local; this does not introduce a network or shared-SQLite database.

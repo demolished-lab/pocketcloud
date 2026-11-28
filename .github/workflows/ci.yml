@@ -17,12 +17,81 @@ jobs:
           python-version: "3.12"
       - name: Install locked runtime
         run: python -m pip install -r requirements.lock
-      - name: Run runtime tests and static checks
+      - name: Build distribution wheel
         run: |
-          PYTHONPATH=runtime python -m unittest discover -s tests -v
-          PYTHONPATH=runtime python -m compileall -q runtime tests scripts/testing/soak_runtime.py scripts/testing/target_preflight.py
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/pocketcloud-wheelhouse" .
+          wheel="$(find "$RUNNER_TEMP/pocketcloud-wheelhouse" -maxdepth 1 -name '*.whl' -print -quit)"
+          test -n "$wheel"
+          echo "POCKETCLOUD_WHEEL=$wheel" >> "$GITHUB_ENV"
+      - name: Install distribution wheel in clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/runtime-wheel-venv"
+          "$RUNNER_TEMP/runtime-wheel-venv/bin/python" -m pip install "$POCKETCLOUD_WHEEL"
+          "$RUNNER_TEMP/runtime-wheel-venv/bin/python" -m pip check
+      - name: Verify installed wheel metadata and migration SQL
+        run: |
+          "$RUNNER_TEMP/runtime-wheel-venv/bin/python" - <<'PY'
+          from importlib import metadata
+          from importlib.resources import files
+          import pocketcloud
+          import pocketcloud_worker
+
+          assert metadata.version("pocketcloud-runtime") == "0.3.0"
+          assert pocketcloud.__version__ == "0.3.0"
+          assert pocketcloud_worker.__file__
+          migration = files("pocketcloud") / "migrations" / "0001_initial_jobs.sql"
+          assert migration.is_file(), migration
+          distributed_migration = (
+              files("pocketcloud") / "migrations" / "0002_distributed_runtime.sql"
+          )
+          assert distributed_migration.is_file(), distributed_migration
+          PY
+          "$RUNNER_TEMP/runtime-wheel-venv/bin/pocketcloud" --help > /dev/null
+          "$RUNNER_TEMP/runtime-wheel-venv/bin/pocketcloud-worker" --help > /dev/null
+      - name: Run runtime and worker tests in clean wheel environment
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/runtime-wheel-venv/bin/python" -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
+      - name: Run static checks
+        run: |
+          PYTHONPATH=runtime:worker python -m compileall -q runtime worker tests scripts/testing/soak_runtime.py scripts/testing/target_preflight.py
           python -m pip check
           bash -n scripts/termux/run.sh scripts/termux/supervisor.sh
+
+  distributed-worker-windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Build and install distribution wheel
+        shell: pwsh
+        run: |
+          $wheelhouse = Join-Path $env:RUNNER_TEMP "pocketcloud-wheelhouse"
+          python -m pip wheel --no-deps --wheel-dir $wheelhouse .
+          $wheel = (Get-ChildItem $wheelhouse -Filter "*.whl" | Select-Object -First 1).FullName
+          if (-not $wheel) { throw "distribution wheel was not built" }
+          "POCKETCLOUD_WHEEL=$wheel" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          python -m venv (Join-Path $env:RUNNER_TEMP "worker-wheel-venv")
+          $python = Join-Path $env:RUNNER_TEMP "worker-wheel-venv\Scripts\python.exe"
+          & $python -m pip install $wheel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run portable distributed and worker tests
+        shell: pwsh
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP "worker-wheel-venv\Scripts\python.exe"
+          Set-Location $env:RUNNER_TEMP
+          & $python -m unittest discover -s "$env:GITHUB_WORKSPACE\tests" -p "test_distributed*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m unittest discover -s "$env:GITHUB_WORKSPACE\tests" -p "test_worker*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m unittest discover -s "$env:GITHUB_WORKSPACE\tests" -p "test_foundation.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:RUNNER_TEMP "worker-wheel-venv\Scripts\pocketcloud-worker.exe") --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   termux-wheel-resolution:
     runs-on: ubuntu-24.04

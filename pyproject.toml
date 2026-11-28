@@ -1,13 +1,52 @@
+[build-system]
+requires = [
+  "setuptools==75.8.0",
+  "wheel==0.45.1",
+]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "pocketcloud-runtime"
-version = "0.2.0"
-description = "Rootless local runtime foundation for PocketCloud"
+version = "0.3.0"
+description = "Rootless PocketCloud runtime, pairing host, and worker packages"
+readme = "README.md"
 requires-python = ">=3.11"
+license = { file = "LICENSE" }
 dependencies = [
+  "anyio==4.16.0",
   "starlette==1.10.0",
   "uvicorn==0.54.0",
   "SQLAlchemy==2.1.6",
 ]
+
+[project.optional-dependencies]
+pairing = [
+  "cffi==2.1.1",
+  "cryptography==50.0.2",
+  "pycparser==3.12",
+  "qrcode==8.2",
+]
+
+[project.scripts]
+pocketcloud = "pocketcloud.cli:main"
+pocketcloud-worker = "pocketcloud_worker.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.package-dir]
+pocketcloud = "runtime/pocketcloud"
+pairing_host = "pairing_host"
+pocketcloud_worker = "worker/pocketcloud_worker"
+
+[tool.setuptools.packages.find]
+where = ["runtime", ".", "worker"]
+include = ["pocketcloud*", "pairing_host*", "pocketcloud_worker*"]
+exclude = ["pairing_host.tests*"]
+namespaces = true
+
+[tool.setuptools.package-data]
+pocketcloud = ["migrations/*.sql"]
 
 [tool.pocketcloud]
 # requirements.lock is the Linux host lock; requirements-termux.lock was separately

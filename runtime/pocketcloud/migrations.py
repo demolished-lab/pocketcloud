@@ -43,37 +43,48 @@ def apply_migrations(engine: Engine, directory: Path) -> int:
     """Apply immutable, checksummed SQLite migrations in one transaction each."""
     applied_count = 0
     entries = _migration_files(directory)
+
+    # The migration ledger has its own transaction so a later migration failure
+    # cannot roll back ledger creation along with partially applied DDL.
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             "version INTEGER PRIMARY KEY, checksum_sha256 TEXT NOT NULL, applied_at TEXT NOT NULL)"
         )
+
+    with engine.connect() as connection:
         rows = connection.exec_driver_sql(
             "SELECT version, checksum_sha256 FROM schema_migrations ORDER BY version"
         ).all()
-        applied = {int(row[0]): str(row[1]) for row in rows}
+    applied = {int(row[0]): str(row[1]) for row in rows}
+    applied_versions = sorted(applied)
 
-        for version, path in entries:
-            source_bytes = path.read_bytes()
-            checksum = hashlib.sha256(source_bytes).hexdigest()
-            if version in applied:
-                if applied[version] != checksum:
-                    raise RuntimeError("an applied migration file changed; refusing to alter schema history")
-                continue
-            if version != len(applied) + 1:
-                raise RuntimeError("schema migration history has a gap; refusing to skip a migration")
+    if applied_versions and applied_versions[-1] > len(entries):
+        raise RuntimeError("database schema is newer than this PocketCloud runtime")
+    if applied_versions != list(range(1, len(applied_versions) + 1)):
+        raise RuntimeError("schema migration history has a gap; refusing to skip a migration")
 
-            source = source_bytes.decode("utf-8")
-            for statement in _statements(source):
+    for version, path in entries:
+        source_bytes = path.read_bytes()
+        checksum = hashlib.sha256(source_bytes).hexdigest()
+        if version in applied:
+            if applied[version] != checksum:
+                raise RuntimeError("an applied migration file changed; refusing to alter schema history")
+            continue
+        if version != len(applied) + 1:
+            raise RuntimeError("schema migration history has a gap; refusing to skip a migration")
+
+        source = source_bytes.decode("utf-8")
+        statements = _statements(source)
+        applied_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        with engine.begin() as connection:
+            for statement in statements:
                 connection.exec_driver_sql(statement)
-            applied_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             connection.exec_driver_sql(
                 "INSERT INTO schema_migrations(version, checksum_sha256, applied_at) VALUES (?, ?, ?)",
                 (version, checksum, applied_at),
             )
-            applied[version] = checksum
-            applied_count += 1
+        applied[version] = checksum
+        applied_count += 1
 
-        if applied and max(applied) > len(entries):
-            raise RuntimeError("database schema is newer than this PocketCloud runtime")
     return applied_count

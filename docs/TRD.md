@@ -2,7 +2,7 @@
 
 ## Runtime topology
 
-The phone is intended to be the single logical authority for desired state and assignment. The first external worker target is a Windows laptop. Current implementation remains a loopback-only phone-side runtime foundation; there is no worker dispatch, LAN API, dashboard, or production distributed execution. Later worker processes may buffer already-authorized work/results during disconnects but must not assign new phone-owned jobs.
+The phone is intended to be the single logical authority for desired state and assignment. The first external worker target is a Windows laptop. The repository now contains a platform-neutral host vertical slice for phone-authoritative assignments and worker events, plus a separate portable worker runtime. It is not yet a production distributed system: there is no encrypted real-LAN transport, discovery, dashboard, native Android session/control-centre integration, background service, or target-device evidence. Workers may buffer already-authorized work/results during disconnects but must not assign new phone-owned jobs.
 
 ## Stage 1 dependency decision and Android compatibility
 
@@ -22,7 +22,7 @@ The API has strict hand-validated request schemas, bounded request bodies, a sin
 
 The native supervisor is an explicit, user-started FGS foundation. It calls only the declared Termux `RUN_COMMAND` service and a fixed repository-owned script with allowlisted `start`, `stop`, or `status` verbs. Termux 0.109+ one-shot result callbacks are required for outcome reporting; the foreground Stop notification is removed only when the callback confirms exit code zero. Missing callback after 30 seconds is reported as unconfirmed, not success. A live PID not proven to belong to PocketCloud returns nonzero and its PID record is preserved; only a confirmed stale/dead record is cleaned. The Termux script rejects traversal and symlinked state-path components before filesystem mutation. It does not accept shell commands from QR/network input. Android 14+ `specialUse` declaration and Play review are policy-sensitive; the repository does not claim distribution approval. No boot receiver or uptime guarantee is permitted by this design.
 
-The pairing bootstrap is specified in `docs/PAIRING_PROTOCOL.md`: a five-minute one-use QR token, local numeric private/ULA IP, TLS certificate SPKI pin, Android Keystore P-256 phone proof-of-possession, printable-name validation shared across Android/Python, and explicit approval on both devices. The laptop HTTPS listener binds only the advertised interface, caps at eight workers, and applies a five-second TLS-handshake/header/body timeout inside worker threads. The host records verified approval decisions in a bounded, sanitized local audit file; malformed requests and HTTP access details are not logged. No remote job/command API is part of Stage 2 pairing. Security review, revocation UI, persistent authenticated sessions, key recovery and real same-LAN phone/laptop validation remain open gates.
+The pairing bootstrap is specified in `docs/PAIRING_PROTOCOL.md`: a five-minute one-use QR token, local numeric private/ULA IP, TLS certificate SPKI pin, Android Keystore P-256 phone proof-of-possession, printable-name validation shared across Android/Python, and explicit approval on both devices. The laptop HTTPS listener binds only the advertised interface, caps at eight workers, and applies a five-second TLS-handshake/header/body timeout inside worker threads. The host records verified approval decisions in a bounded, sanitized local audit file; malformed requests and HTTP access details are not logged. No remote job/command API is part of Stage 2 pairing. The later distributed host slice adds durable authenticated sessions after pairing approval, but native Android session integration, a revocation/rotation UI, OS-backed key storage, key recovery, encrypted real-LAN transport, and real same-LAN phone/laptop validation remain open gates.
 
 ## Runtime dependency policy
 
@@ -35,10 +35,12 @@ Private keys are generated on-device and stored using platform facilities where 
 ## Repository areas
 
 - `runtime/pocketcloud`: Stage 1 loopback API, config, SQLite, jobs and approved handler.
+- `runtime/pocketcloud/distributed`: platform-neutral trust, sessions, assignments, leases, checkpoints, event outbox/inbox, and capability-aware scheduling core.
 - `runtime/pocketcloud/migrations`: checksummed SQLite SQL schema versions.
 - `scripts/termux`: rootless manual launcher and fixed-verb supervisor control script.
 - `android-supervisor`: native Android foreground-service and pairing client, subject to build/device gates.
 - `pairing_host`: laptop HTTPS pairing/bootstrap host; no worker execution API.
+- `worker/pocketcloud_worker`: portable worker-local runtime, truthful capability collector, and registered-handler-only execution.
 - `tests`, `scripts/testing`, `docs`: automated host evidence, bounded soak harness, specifications and test records.
 
 ## References

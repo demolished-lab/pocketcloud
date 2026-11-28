@@ -17,9 +17,15 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-RUNTIME_PATH = str(REPOSITORY_ROOT / "runtime")
-if RUNTIME_PATH not in sys.path:
-    sys.path.insert(0, RUNTIME_PATH)
+SOURCE_RUNTIME_PATH = str(REPOSITORY_ROOT / "runtime")
+try:
+    import pocketcloud
+except ModuleNotFoundError:
+    if SOURCE_RUNTIME_PATH not in sys.path:
+        sys.path.insert(0, SOURCE_RUNTIME_PATH)
+    import pocketcloud
+
+RUNTIME_PATH = str(Path(pocketcloud.__file__).resolve().parent.parent)
 
 from pocketcloud.db import create_sqlite_engine
 from pocketcloud.config import load_settings, prepare_data_dir, require_unprivileged

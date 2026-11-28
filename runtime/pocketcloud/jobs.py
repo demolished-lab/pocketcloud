@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -176,7 +176,20 @@ def _execute_job_serialized(factory: sessionmaker[Session], job_id: str) -> None
 def reconcile_interrupted_jobs(factory: sessionmaker[Session]) -> int:
     """Quarantine unfinished attempts after process restart; never replay them blindly."""
     with factory.begin() as session:
-        interrupted = list(session.scalars(select(Job).where(Job.status.in_(("pending", "running")))))
+        distributed_job_ids: set[str] = set()
+        if inspect(session.get_bind()).has_table("distributed_jobs"):
+            from pocketcloud.distributed.models import DistributedJob
+
+            distributed_job_ids = set(
+                session.scalars(select(DistributedJob.job_id))
+            )
+        interrupted = [
+            job
+            for job in session.scalars(
+                select(Job).where(Job.status.in_(("pending", "running")))
+            )
+            if job.id not in distributed_job_ids
+        ]
         now = utcnow()
         for job in interrupted:
             job.status = "needs_reconciliation"

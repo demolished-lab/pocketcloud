@@ -76,4 +76,40 @@ No Windows laptop, GPU driver, CUDA, sleep-state, or actual-laptop validation wa
 
 The final full local runtime-plus-preflight discovery passed **28 tests** in 23.433 seconds: 20 runtime integration tests and eight mocked ADB preflight tests. The pairing-host suite passed **17 tests** in 0.206 seconds. Python compile checks, preflight CLI help/missing-ADB behavior, Termux shell syntax, workflow/Dependabot YAML parsing, action SHA-format validation, and `git diff --check` also passed. The YAML parser was installed only in a disposable `/tmp` location; no project dependency was added.
 
-The updated workflow uses official actions pinned by full commit SHA, with release-version comments, and fixed runner labels `ubuntu-24.04` and `windows-2025`. The current [run 41669385018](https://github.com/demolished-lab/pocketcloud/actions/runs/41669385018) on commit `a49fdbc` passed all five jobs. Linux ran the full runtime/preflight suite; hosted Windows explicitly passed the eight portable preflight tests and the pairing-host suite; Android unit tests/build and Termux wheel resolution also passed. Hosted CI remains software evidence only; no Android phone or target Windows laptop was tested.
+The updated workflow uses official actions pinned by full commit SHA, with release-version comments, and fixed runner labels `ubuntu-24.04` and `windows-2025`. The current [run 41670206052](https://github.com/demolished-lab/pocketcloud/actions/runs/41670206052) on commit `c5c3dae` passed all five jobs. Linux ran the full runtime/preflight suite; hosted Windows explicitly passed the eight portable preflight tests and the pairing-host suite; Android unit tests/build and Termux wheel resolution also passed. Hosted CI remains software evidence only; no Android phone or target Windows laptop was tested.
+
+## Distributed vertical-slice follow-up — 2026-11-28
+
+The distributed work was validated in the uncommitted `feature/distributed-runtime-slice` working tree. Linux command:
+
+```sh
+PYTHONPATH=$HOME/.cache/pocketcloud-python:runtime:worker \
+  python3 -m unittest discover -s tests -v
+```
+
+Result: **85 tests ran: 84 passed and one expected skip** in 71.099 seconds. The skip is the wheel-content test when `POCKETCLOUD_WHEEL` is not supplied. The suite includes 38 distributed-runtime tests, one phone-like authority/portable-worker E2E test, five worker-runtime tests, six capability tests, seven foundation/migration/packaging tests, the unchanged Stage 1 runtime suite, and the mocked ADB preflight suite.
+
+The portable set also ran on Windows CPython 3.13.17: **56 passed and one expected wheel-environment skip** in 11.526 seconds from the working tree. A clean Windows virtual environment was then created, the current wheel and its locked runtime dependencies were installed, and the same installed-wheel set passed **57/57** with no skip in separate distributed (39), worker (11), and foundation (7) runs. The pairing-host command separately passed **17/17** in 0.248 seconds.
+
+The wheel was `pocketcloud_runtime-0.3.0-py3-none-any.whl`, 82,898 bytes, SHA-256 `46041c733f5a48fb44705edf20003dc7fade445c8752865592304a04b6f44c59`. Inspection confirmed `pocketcloud`, `pocketcloud.distributed`, `pocketcloud_worker`, `pairing_host`, and both `0001_initial_jobs.sql` and `0002_distributed_runtime.sql`. Fresh-wheel `pip check`, Linux and Windows compile checks, Linux `pocketcloud`/`pocketcloud-worker` help checks, Windows `pocketcloud-worker` help, Termux shell syntax checks, and `git diff --check` passed. The POSIX-only phone CLI is not expected to import on Windows.
+
+Distributed hardening coverage includes:
+
+- concurrent local origin-sequence allocation and concurrent worker attempt claiming;
+- concurrent read access without blocking an explicit writer and no cold-outbox deadlock;
+- atomic assignment state/event/session-envelope persistence, including rollback after an injected envelope failure;
+- exact assignment-envelope retransmission and strict session-stream ordering;
+- full-envelope replay identity, including rejection of sequence reuse with a different kind;
+- Stage 1 restart reconciliation that cannot resurrect distributed pending work;
+- lease expiry sweep, explicit higher-epoch reconciliation, and worker application of expiry/reconciliation;
+- worker-local heartbeat extension and authority lease extension;
+- contiguous checkpoint enforcement on worker and authority;
+- assignment aggregate/version binding to the current lease;
+- monotonic remote origin sequences and event-ID/content conflict rejection;
+- mirrored terminal/quarantined attempt state;
+- protection of a reconciliation quarantine from a stale executor;
+- expired-deadline rejection in both scheduling and atomic lease issuance;
+- truthful, fresh, checksummed capability observations and trust/handler authorization;
+- worker identity persistence, crash-releasable runtime locking, and approved-handler-only execution.
+
+These are host software results from Linux and a Windows PC environment. They do not establish encrypted real-LAN interoperability, Android/Termux lifecycle behavior, physical phone/laptop operation, target Windows hardware behavior, backup/restore, power-loss recovery, or a long-duration reliability claim. The branch was not committed, pushed, merged, or submitted to CI.
