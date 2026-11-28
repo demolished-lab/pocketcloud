@@ -156,6 +156,19 @@ class JobAssignment(DistributedBase):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class WorkerLeaseEpochWatermark(DistributedBase):
+    """Highest lease epoch observed by one worker for one job."""
+
+    __tablename__ = "worker_lease_epoch_watermarks"
+
+    job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    worker_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    highest_lease_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    assignment_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    lease_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class WorkerAttempt(DistributedBase):
     __tablename__ = "worker_attempts"
     __table_args__ = (

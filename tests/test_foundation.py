@@ -282,6 +282,10 @@ class FoundationTests(unittest.TestCase):
         self.assertIn("pairing_host/__init__.py", names)
         self.assertIn("pocketcloud/migrations/0001_initial_jobs.sql", names)
         self.assertIn("pocketcloud/migrations/0002_distributed_runtime.sql", names)
+        self.assertIn(
+            "pocketcloud/migrations/0003_worker_lease_watermarks.sql",
+            names,
+        )
         self.assertIn("pocketcloud = pocketcloud.cli:main", entry_points)
         self.assertIn("pocketcloud-worker = pocketcloud_worker.cli:main", entry_points)
         worker_package = REPOSITORY_ROOT / "worker" / "pocketcloud_worker"

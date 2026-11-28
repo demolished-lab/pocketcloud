@@ -429,6 +429,8 @@ class AuthorityStore:
                 if (
                     previous_assignment is None
                     or not previous_assignment_id
+                    or not isinstance(previous_worker_id, str)
+                    or not previous_worker_id
                     or not isinstance(previous_lease_id, str)
                     or not previous_lease_id
                     or isinstance(previous_lease_epoch, bool)
