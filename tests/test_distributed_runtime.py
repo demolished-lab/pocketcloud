@@ -30,6 +30,7 @@ from pocketcloud.distributed.scheduler import Scheduler
 from pocketcloud.distributed.models import (
     DistributedSession,
     DomainEvent,
+    EventInbox,
     JobAssignment,
     JobCheckpoint,
     SessionOutbox,
@@ -1337,6 +1338,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             now=issued,
         )
         verify_in_session_for_test(self.worker.sessions, assignment)
+        verify_in_session_for_test(self.worker.sessions, assignment)
         self.worker.store.accept_assignment(assignment["body"])
         self.authority.confirm_event_published(
             self.session_id,
@@ -2154,6 +2156,313 @@ class DistributedRuntimeTests(unittest.TestCase):
         self.assertTrue(
             self.worker.apply_authority_event(reconciliation)["accepted"]
         )
+
+    def test_assignment_response_keeps_session_duplicate_independent(self) -> None:
+        job_id = self._schedule("distributed:session-duplicate-dimensions")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        verification = verify_in_session_for_test(
+            self.worker.sessions,
+            assignment,
+        )
+        self.assertFalse(verification.duplicate)
+
+        calls: list[str] = []
+        repaired = self.worker.accept_assignment(
+            assignment,
+            self._executor(calls),
+        )
+        self.assertTrue(repaired["accepted"])
+        self.assertFalse(repaired["duplicate"])
+        self.assertTrue(repaired["session_duplicate"])
+        self.assertTrue(repaired["executed"])
+        self.assertEqual(len(calls), 1)
+
+        replay = self.worker.accept_assignment(
+            assignment,
+            self._executor(calls),
+        )
+        self.assertTrue(replay["accepted"])
+        self.assertTrue(replay["duplicate"])
+        self.assertTrue(replay["session_duplicate"])
+        self.assertFalse(replay["executed"])
+        self.assertEqual(len(calls), 1)
+
+    def test_wrong_envelope_kind_does_not_consume_the_session_head(self) -> None:
+        job_id = self._schedule("distributed:wrong-kind-rollback")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        accepted = self.worker.store.accept_assignment(assignment["body"])
+        receipt_event = accepted["receipt_event"]
+        self.assertIsNotNone(receipt_event)
+        legitimate = sign_unpersisted_for_test(
+            self.worker.sessions,
+            session_id=self.session_id,
+            kind="event",
+            body=receipt_event,
+        )
+        with self.worker_factory() as session:
+            worker_session = session.get(DistributedSession, self.session_id)
+            self.assertIsNotNone(worker_session)
+            worker_send_key = bytes(worker_session.send_key)
+        conflicting = sign_envelope(
+            kind="assignment",
+            sender_device_id=self.worker_id,
+            session_id=self.session_id,
+            sequence=int(legitimate["sequence"]),
+            sent_at=int(legitimate["sent_at"]),
+            body=receipt_event,
+            key=worker_send_key,
+        )
+        with self.assertRaisesRegex(SessionError, "unexpected_envelope_kind"):
+            self.authority.accept_worker_event(conflicting)
+
+        applied = self.authority.accept_worker_event(legitimate)
+        self.assertTrue(applied["accepted"])
+        self.assertFalse(applied["session_duplicate"])
+
+    def test_wrong_event_origin_does_not_consume_the_session_head(self) -> None:
+        job_id = self._schedule("distributed:wrong-origin-rollback")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        accepted = self.worker.store.accept_assignment(assignment["body"])
+        receipt_event = accepted["receipt_event"]
+        self.assertIsNotNone(receipt_event)
+        legitimate = sign_unpersisted_for_test(
+            self.worker.sessions,
+            session_id=self.session_id,
+            kind="event",
+            body=receipt_event,
+        )
+        spoofed_body = dict(receipt_event)
+        spoofed_body["origin_device_id"] = "spoofed-worker"
+        spoofed_body["checksum_sha256"] = event_checksum(spoofed_body)
+        with self.worker_factory() as session:
+            worker_session = session.get(DistributedSession, self.session_id)
+            self.assertIsNotNone(worker_session)
+            worker_send_key = bytes(worker_session.send_key)
+        spoofed = sign_envelope(
+            kind="event",
+            sender_device_id=self.worker_id,
+            session_id=self.session_id,
+            sequence=int(legitimate["sequence"]),
+            sent_at=int(legitimate["sent_at"]),
+            body=spoofed_body,
+            key=worker_send_key,
+        )
+        with self.assertRaisesRegex(SessionError, "event_origin_mismatch"):
+            self.authority.accept_worker_event(spoofed)
+
+        applied = self.authority.accept_worker_event(legitimate)
+        self.assertTrue(applied["accepted"])
+        self.assertFalse(applied["session_duplicate"])
+
+    def test_unsupported_authority_event_does_not_consume_the_session_head(
+        self,
+    ) -> None:
+        job_id = self._schedule("distributed:unsupported-event-rollback")
+        issued = datetime.now(UTC)
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            lease_seconds=1,
+            now=issued,
+        )
+        verify_in_session_for_test(self.worker.sessions, assignment)
+        self.worker.store.accept_assignment(assignment["body"])
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(assignment["body"]["event_id"]),
+        )
+        self.assertTrue(
+            self.authority.store.expire_lease(
+                job_id,
+                now=issued + timedelta(seconds=5),
+            )
+        )
+        expiry = self.authority.pending_event_envelopes(
+            session_id=self.session_id,
+            limit=1,
+        )[0]
+        unsupported_body = dict(expiry["body"])
+        unsupported_body["event_type"] = "unsupported.authority.event"
+        unsupported_body["checksum_sha256"] = event_checksum(unsupported_body)
+        with self.authority_factory() as session:
+            authority_session = session.get(DistributedSession, self.session_id)
+            self.assertIsNotNone(authority_session)
+            authority_send_key = bytes(authority_session.send_key)
+        unsupported = sign_envelope(
+            kind="event",
+            sender_device_id=self.authority_id,
+            session_id=self.session_id,
+            sequence=int(expiry["sequence"]),
+            sent_at=int(expiry["sent_at"]),
+            body=unsupported_body,
+            key=authority_send_key,
+        )
+        with self.assertRaisesRegex(SessionError, "unsupported_authority_event"):
+            self.worker.apply_authority_event(unsupported)
+
+        applied = self.worker.apply_authority_event(expiry)
+        self.assertTrue(applied["accepted"])
+        self.assertFalse(applied["session_duplicate"])
+
+    def test_failed_assignment_application_rolls_back_its_watermark(self) -> None:
+        job_id = self._schedule("distributed:atomic-watermark-rollback")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        with mock.patch(
+            "pocketcloud.distributed.worker_store.validate_remote_origin_sequence",
+            side_effect=RuntimeError("injected_watermark_rollback"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "injected_watermark_rollback",
+            ):
+                self.worker.accept_assignment(assignment, self._executor([]))
+
+        with self.worker_factory() as session:
+            self.assertIsNone(
+                session.get(
+                    WorkerLeaseEpochWatermark,
+                    (job_id, self.worker_id),
+                )
+            )
+            self.assertEqual(
+                session.query(JobAssignment)
+                .filter(JobAssignment.job_id == job_id)
+                .count(),
+                0,
+            )
+            self.assertEqual(
+                session.query(WorkerAttempt)
+                .filter(WorkerAttempt.job_id == job_id)
+                .count(),
+                0,
+            )
+
+        calls: list[str] = []
+        accepted = self.worker.accept_assignment(
+            assignment,
+            self._executor(calls),
+        )
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(len(calls), 1)
+
+    def test_execution_requires_the_current_lease_watermark(self) -> None:
+        job_id = self._schedule("distributed:execution-watermark")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        self.worker.store.accept_assignment(assignment["body"])
+        with self.worker_factory.begin() as session:
+            watermark = session.get(
+                WorkerLeaseEpochWatermark,
+                (job_id, self.worker_id),
+            )
+            self.assertIsNotNone(watermark)
+            watermark.highest_lease_epoch = 2
+            watermark.assignment_id = str(uuid.uuid4())
+            watermark.lease_id = str(uuid.uuid4())
+
+        calls: list[str] = []
+        with self.assertRaisesRegex(
+            WorkerStoreError,
+            "assignment_epoch_not_current",
+        ):
+            self.worker.store.execute_assignment(
+                str(assignment["body"]["payload"]["assignment_id"]),
+                self._executor(calls),
+            )
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            self.worker.store.attempt_state(
+                str(assignment["body"]["payload"]["assignment_id"])
+            )["status"],
+            "received",
+        )
+
+    def test_execution_requires_an_applied_reconciliation_marker(self) -> None:
+        job_id = self._schedule("distributed:execution-reconciliation-marker")
+        issued = datetime.now(UTC)
+        first = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            lease_seconds=1,
+            now=issued,
+        )
+        verify_in_session_for_test(self.worker.sessions, first)
+        self.worker.store.accept_assignment(first["body"])
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(first["body"]["event_id"]),
+        )
+        self.assertTrue(
+            self.authority.store.expire_lease(
+                job_id,
+                now=issued + timedelta(seconds=5),
+            )
+        )
+        replacement = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            lease_seconds=60,
+            allow_reconciliation=True,
+            now=issued + timedelta(seconds=5),
+        )
+        expiry = self.authority.pending_event_envelopes(
+            session_id=self.session_id,
+            limit=1,
+        )[0]
+        self.assertTrue(self.worker.apply_authority_event(expiry)["accepted"])
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(expiry["body"]["event_id"]),
+        )
+        reconciliation = self.authority.pending_event_envelopes(
+            session_id=self.session_id,
+            limit=1,
+        )[0]
+        self.assertTrue(
+            self.worker.apply_authority_event(reconciliation)["accepted"]
+        )
+        self.worker.store.accept_assignment(replacement["body"])
+
+        with self.worker_factory.begin() as session:
+            reconciliation_inbox = session.get(
+                EventInbox,
+                str(reconciliation["body"]["event_id"]),
+            )
+            self.assertIsNotNone(reconciliation_inbox)
+            session.delete(reconciliation_inbox)
+
+        calls: list[str] = []
+        with self.assertRaisesRegex(
+            WorkerStoreError,
+            "reconciliation_not_applied",
+        ):
+            self.worker.store.execute_assignment(
+                str(replacement["body"]["payload"]["assignment_id"]),
+                self._executor(calls),
+            )
+        self.assertEqual(calls, [])
 
     def test_non_durable_session_state_helpers_are_forbidden(self) -> None:
         with self.worker_factory() as session:

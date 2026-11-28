@@ -157,7 +157,7 @@ class JobAssignment(DistributedBase):
 
 
 class WorkerLeaseEpochWatermark(DistributedBase):
-    """Highest lease epoch observed by one worker for one job."""
+    """Highest lease epoch durably committed by one worker for one job."""
 
     __tablename__ = "worker_lease_epoch_watermarks"
 

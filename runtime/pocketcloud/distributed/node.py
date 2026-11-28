@@ -384,13 +384,19 @@ class WorkerNode:
                 raise SessionError("event_origin_mismatch")
             accepted = self.store.accept_assignment_in_session(session, body)
         if accepted["duplicate"]:
-            return {"accepted": True, "duplicate": True, "executed": False}
+            return {
+                "accepted": True,
+                "duplicate": True,
+                "session_duplicate": verification.duplicate,
+                "executed": False,
+            }
         assignment_id = str(verification.envelope.body["payload"]["assignment_id"])
         execution = self.store.execute_assignment(assignment_id, executor)
         return {
             **accepted,
             "accepted": True,
             "duplicate": False,
+            "session_duplicate": verification.duplicate,
             "executed": True,
             **execution,
         }

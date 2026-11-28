@@ -327,6 +327,22 @@ class WorkerStore:
         watermark.lease_id = lease_id
         watermark.updated_at = timestamp
 
+    def _require_current_lease_watermark(
+        self,
+        session: Session,
+        assignment: JobAssignment,
+    ) -> None:
+        """Require the assignment to be the worker's current lease context."""
+        watermark = self._lease_epoch_watermark(session, assignment.job_id)
+        if watermark is None:
+            raise WorkerStoreError("assignment_epoch_not_current")
+        if (
+            int(watermark.highest_lease_epoch) != int(assignment.lease_epoch)
+            or watermark.assignment_id != assignment.id
+            or watermark.lease_id != assignment.lease_id
+        ):
+            raise WorkerStoreError("assignment_epoch_not_current")
+
     def _validate_reconciliation_binding(
         self,
         session: Session,
@@ -419,13 +435,15 @@ class WorkerStore:
             if not isinstance(expiry_event_id, str) or not expiry_event_id:
                 raise WorkerStoreError("reconciliation_expiry_event_missing")
             expiry = session.get(DomainEvent, expiry_event_id)
+            expiry_inbox = session.get(EventInbox, expiry_event_id)
             if (
                 expiry is None
                 or expiry.origin_device_id != origin_device_id
                 or expiry.event_type != "assignment.expired"
                 or expiry.aggregate_id != previous_assignment_id
                 or expiry.aggregate_version != previous_epoch
-                or session.get(EventInbox, expiry_event_id) is None
+                or expiry_inbox is None
+                or expiry_inbox.applied_at is None
             ):
                 raise WorkerStoreError("reconciliation_expiry_not_applied")
             try:
@@ -514,6 +532,9 @@ class WorkerStore:
         )
         if reconciliation is None:
             raise WorkerStoreError("replacement_requires_reconciliation")
+        reconciliation_inbox = session.get(EventInbox, reconciliation.event_id)
+        if reconciliation_inbox is None or reconciliation_inbox.applied_at is None:
+            raise WorkerStoreError("reconciliation_not_applied")
         try:
             reconciliation_payload = json.loads(reconciliation.payload_json)
         except (TypeError, json.JSONDecodeError) as exc:
@@ -572,6 +593,7 @@ class WorkerStore:
                 raise WorkerStoreError("attempt_already_executing")
             if attempt.status not in {"running", "received"}:
                 raise WorkerStoreError("attempt_not_executable")
+            self._require_current_lease_watermark(session, assignment)
             if assignment.expires_at <= timestamp:
                 raise WorkerStoreError("assignment_lease_expired")
             details = self._assignment_details(session, assignment)

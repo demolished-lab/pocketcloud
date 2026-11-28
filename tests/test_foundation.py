@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -232,6 +233,101 @@ class FoundationTests(unittest.TestCase):
             finally:
                 engine.dispose()
 
+    def test_watermark_migration_backfills_existing_worker_attempts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pocketcloud-upgrade-") as raw_directory:
+            root = Path(raw_directory)
+            migration_directory = root / "migrations"
+            migration_directory.mkdir()
+            source_directory = (
+                REPOSITORY_ROOT / "runtime" / "pocketcloud" / "migrations"
+            )
+            for version in (1, 2, 3):
+                source = next(source_directory.glob(f"{version:04d}_*.sql"))
+                shutil.copyfile(source, migration_directory / source.name)
+
+            database_path = root / "state.sqlite3"
+            engine = create_sqlite_engine(
+                URL.create("sqlite", database=str(database_path))
+            )
+            try:
+                self.assertEqual(
+                    apply_migrations(engine, migration_directory),
+                    3,
+                )
+                with engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        "INSERT INTO job_assignments ("
+                        "id, job_id, worker_id, lease_id, lease_epoch, status, "
+                        "issued_at, expires_at, completed_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                        (
+                            "attempt-upgrade-assignment",
+                            "attempt-upgrade-job",
+                            "attempt-upgrade-worker",
+                            "attempt-upgrade-lease",
+                            2,
+                            "received",
+                            "2026-11-28 00:00:00",
+                            "2026-11-28 00:01:00",
+                        ),
+                    )
+                    connection.exec_driver_sql(
+                        "INSERT INTO worker_attempts ("
+                        "id, assignment_id, job_id, worker_id, lease_id, "
+                        "lease_epoch, status, receipt_at, result_json, "
+                        "result_sha256, error_code, acknowledged_at, created_at, "
+                        "updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, "
+                        "NULL, ?, ?)",
+                        (
+                            "attempt-upgrade-id",
+                            "attempt-upgrade-assignment",
+                            "attempt-upgrade-job",
+                            "attempt-upgrade-worker",
+                            "attempt-upgrade-lease",
+                            2,
+                            "received",
+                            "2026-11-28 00:00:00",
+                            "2026-11-28 00:00:00",
+                            "2026-11-28 00:00:00",
+                        ),
+                    )
+
+                shutil.copyfile(
+                    source_directory / "0004_backfill_worker_lease_epoch_watermarks.sql",
+                    migration_directory
+                    / "0004_backfill_worker_lease_epoch_watermarks.sql",
+                )
+                self.assertEqual(
+                    apply_migrations(engine, migration_directory),
+                    1,
+                )
+                with engine.connect() as connection:
+                    row = connection.exec_driver_sql(
+                        "SELECT job_id, worker_id, highest_lease_epoch, "
+                        "assignment_id, lease_id FROM "
+                        "worker_lease_epoch_watermarks"
+                    ).one()
+                    versions = [
+                        int(version[0])
+                        for version in connection.exec_driver_sql(
+                            "SELECT version FROM schema_migrations ORDER BY version"
+                        ).all()
+                    ]
+                self.assertEqual(
+                    row,
+                    (
+                        "attempt-upgrade-job",
+                        "attempt-upgrade-worker",
+                        2,
+                        "attempt-upgrade-assignment",
+                        "attempt-upgrade-lease",
+                    ),
+                )
+                self.assertEqual(versions, [1, 2, 3, 4])
+            finally:
+                engine.dispose()
+
     def test_distribution_metadata_and_package_discovery_are_declared(self) -> None:
         metadata = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         build_system = metadata["build-system"]
@@ -284,6 +380,10 @@ class FoundationTests(unittest.TestCase):
         self.assertIn("pocketcloud/migrations/0002_distributed_runtime.sql", names)
         self.assertIn(
             "pocketcloud/migrations/0003_worker_lease_watermarks.sql",
+            names,
+        )
+        self.assertIn(
+            "pocketcloud/migrations/0004_backfill_worker_lease_epoch_watermarks.sql",
             names,
         )
         self.assertIn("pocketcloud = pocketcloud.cli:main", entry_points)
