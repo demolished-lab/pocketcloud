@@ -677,7 +677,7 @@ class AuthorityStore:
         """Fence every due assigned/running lease and return affected job IDs."""
         if limit < 1 or limit > 1000:
             raise ValueError("limit_must_be_between_1_and_1000")
-        timestamp = db_utcnow(now)
+        selection_timestamp = db_utcnow(now)
         with self.factory() as session:
             job_ids = list(
                 session.scalars(
@@ -685,7 +685,7 @@ class AuthorityStore:
                     .where(
                         DistributedJob.status.in_(("assigned", "running")),
                         DistributedJob.lease_expires_at.is_not(None),
-                        DistributedJob.lease_expires_at <= timestamp,
+                        DistributedJob.lease_expires_at <= selection_timestamp,
                     )
                     .order_by(DistributedJob.lease_expires_at)
                     .limit(limit)
@@ -693,7 +693,11 @@ class AuthorityStore:
             )
         expired: list[str] = []
         for job_id in job_ids:
-            if self.expire_lease(job_id, now=timestamp):
+            # With no explicit test/control clock, let each expiry transaction
+            # sample time only after it owns SQLite's writer reservation. A
+            # sweep that waited behind another writer must not commit a stale
+            # pre-lock lease decision.
+            if self.expire_lease(job_id, now=now):
                 expired.append(str(job_id))
         return expired
 
