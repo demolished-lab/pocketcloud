@@ -18,6 +18,8 @@ from typing import Any, Mapping
 PROTOCOL_VERSION = 1
 MAX_ENVELOPE_BODY_BYTES = 1024 * 1024
 MAX_SIGNATURE_HEX_LENGTH = 64
+ENVELOPE_KIND_EVENT = "event"
+ENVELOPE_KIND_ASSIGNMENT = "assignment"
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ENVELOPE_FIELDS = frozenset(
@@ -60,6 +62,18 @@ def sha256_hex(value: bytes) -> str:
 
 def body_digest(body: Mapping[str, Any]) -> str:
     return sha256_hex(canonical_json_bytes(dict(body)))
+
+
+def envelope_kind_for_event_body(body: Mapping[str, Any]) -> str:
+    """Derive the transport envelope kind from the signed event type."""
+    if not isinstance(body, Mapping):
+        raise ProtocolError("invalid_event_body")
+    event_type = body.get("event_type")
+    if not isinstance(event_type, str) or not 1 <= len(event_type) <= 80:
+        raise ProtocolError("invalid_event_type")
+    if event_type == "assignment.issued":
+        return ENVELOPE_KIND_ASSIGNMENT
+    return ENVELOPE_KIND_EVENT
 
 
 def _signature_transcript(envelope: Mapping[str, Any]) -> bytes:

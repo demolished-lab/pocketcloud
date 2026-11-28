@@ -28,9 +28,12 @@ from pocketcloud.distributed.models import (
     TrustRecord,
 )
 from pocketcloud.distributed.protocol import (
+    ENVELOPE_KIND_ASSIGNMENT,
+    ENVELOPE_KIND_EVENT,
     ProtocolError,
     SignedEnvelope,
     canonical_json_text,
+    envelope_kind_for_event_body,
     sha256_hex,
     sign_envelope,
     validate_envelope,
@@ -312,45 +315,13 @@ class SessionManager:
         body: Mapping[str, Any],
         sent_at: int | None = None,
     ) -> dict[str, Any]:
-        with self.factory.begin() as session:
-            record = session.get(DistributedSession, session_id)
-            if record is None:
-                raise SessionError("session_not_found")
-            # Sample the time after BEGIN IMMEDIATE has acquired the writer
-            # reservation. A blocked signer must not consume a session that
-            # expired while it waited for the database.
-            timestamp = sent_at if sent_at is not None else int(datetime.now(UTC).timestamp())
-            if record.revoked_at is not None:
-                raise SessionError("session_revoked")
-            if _epoch(record.expires_at) <= timestamp:
-                raise SessionError("session_expired")
-            peer = session.get(TrustedDevice, record.peer_device_id)
-            if peer is None or peer.status != "active" or peer.revoked_at is not None:
-                raise SessionError("peer_not_trusted")
-            trust = session.scalar(
-                select(TrustRecord).where(
-                    TrustRecord.local_device_id == record.local_device_id,
-                    TrustRecord.peer_device_id == record.peer_device_id,
-                    TrustRecord.revoked_at.is_(None),
-                )
-            )
-            if trust is None or trust.role != peer.role:
-                raise SessionError("peer_not_trusted")
-            record.send_sequence += 1
-            sequence = record.send_sequence
-            key = bytes(record.send_key)
-            # Sign inside the transaction so a serialization failure rolls
-            # back the sequence allocation instead of stranding the session
-            # with an unusable gap.
-            return sign_envelope(
-                kind=kind,
-                sender_device_id=record.local_device_id,
-                session_id=session_id,
-                sequence=sequence,
-                sent_at=timestamp,
-                body=body,
-                key=key,
-            )
+        """Reject non-durable signing that could strand a session sequence.
+
+        Production callers must use ``sign_persisted`` so the exact signed
+        envelope is recoverable after a crash. This compatibility entry point
+        intentionally performs no sequence allocation.
+        """
+        raise SessionError("non_durable_session_signing_forbidden")
 
     def sign_persisted(
         self,
@@ -386,6 +357,14 @@ class SessionManager:
         sent_at: int | None = None,
     ) -> dict[str, Any]:
         """Persist an exact envelope in a caller-owned atomic transaction."""
+        if not session.in_transaction():
+            raise SessionError("caller_transaction_required")
+        derived_kind = envelope_kind_for_event_body(body)
+        if kind != derived_kind:
+            raise SessionError("envelope_kind_mismatch")
+        body_event_id = body.get("event_id")
+        if not isinstance(body_event_id, str) or body_event_id != event_id:
+            raise SessionError("event_id_mismatch")
         record = session.get(DistributedSession, session_id)
         if record is None:
             raise SessionError("session_not_found")
@@ -424,7 +403,7 @@ class SessionManager:
                 raise SessionError("session_outbox_invalid")
             if (
                 existing.recipient_device_id != recipient_device_id
-                or envelope.get("kind") != kind
+                or envelope.get("kind") != derived_kind
                 or envelope.get("body") != dict(body)
             ):
                 raise SessionError("session_outbox_conflict")
@@ -433,7 +412,7 @@ class SessionManager:
         sequence = record.send_sequence
         key = bytes(record.send_key)
         envelope = sign_envelope(
-            kind=kind,
+            kind=derived_kind,
             sender_device_id=record.local_device_id,
             session_id=session_id,
             sequence=sequence,
@@ -469,6 +448,8 @@ class SessionManager:
         receipt ledger and receive sequence together, so a later envelope
         cannot overtake the unapplied stream head.
         """
+        if not session.in_transaction():
+            raise SessionError("caller_transaction_required")
         validated = validate_envelope(envelope)
         record = session.get(DistributedSession, str(validated["session_id"]))
         if record is None:
@@ -575,11 +556,10 @@ class SessionManager:
         expected_peer_role: str | None = None,
         now_epoch: int | None = None,
     ) -> SessionVerification:
-        validated = validate_envelope(envelope)
-        with self.factory.begin() as session:
-            return self.verify_in_session(
-                session,
-                validated,
-                expected_peer_role=expected_peer_role,
-                now_epoch=now_epoch,
-            )
+        """Reject detached receipt advancement.
+
+        Incoming receipt state must be committed in the same transaction as
+        the corresponding event or assignment application. Callers must use
+        ``verify_in_session`` inside that caller-owned transaction.
+        """
+        raise SessionError("detached_session_verification_forbidden")

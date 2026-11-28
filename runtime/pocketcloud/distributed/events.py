@@ -17,7 +17,11 @@ from pocketcloud.distributed.models import (
     EventOutbox,
     SessionOutbox,
 )
-from pocketcloud.distributed.protocol import canonical_json_text, sha256_hex
+from pocketcloud.distributed.protocol import (
+    canonical_json_text,
+    envelope_kind_for_event_body,
+    sha256_hex,
+)
 from pocketcloud.distributed.session import db_utcnow
 
 
@@ -319,12 +323,19 @@ def pending_session_envelopes(
                 raise ValueError("invalid_session_outbox_envelope") from exc
             if not isinstance(envelope, dict):
                 raise ValueError("invalid_session_outbox_envelope")
-            if envelope.get("kind") != kind:
-                break
+            envelope_kind = envelope.get("kind")
             body = envelope.get("body")
             if not isinstance(body, dict):
                 raise ValueError("invalid_session_outbox_envelope")
-            if event_types is not None and body.get("event_type") not in event_types:
+            validated_event = validate_event_body(body)
+            if envelope_kind != envelope_kind_for_event_body(validated_event):
+                raise ValueError("invalid_session_outbox_envelope")
+            if envelope_kind != kind:
+                break
+            if (
+                event_types is not None
+                and validated_event["event_type"] not in event_types
+            ):
                 break
             row.delivery_attempts += 1
             envelopes.append(envelope)

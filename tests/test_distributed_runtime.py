@@ -51,6 +51,51 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS_DIR = REPOSITORY_ROOT / "runtime" / "pocketcloud" / "migrations"
 
 
+def sign_unpersisted_for_test(
+    manager: SessionManager,
+    *,
+    session_id: str,
+    kind: str,
+    body: dict[str, object],
+    sent_at: int | None = None,
+) -> dict[str, object]:
+    """Create an adversarial test envelope without production outbox state."""
+    with manager.factory.begin() as session:
+        record = session.get(DistributedSession, session_id)
+        if record is None:
+            raise SessionError("session_not_found")
+        record.send_sequence += 1
+        timestamp = (
+            sent_at
+            if sent_at is not None
+            else int(datetime.now(UTC).timestamp())
+        )
+        return sign_envelope(
+            kind=kind,
+            sender_device_id=record.local_device_id,
+            session_id=session_id,
+            sequence=int(record.send_sequence),
+            sent_at=timestamp,
+            body=body,
+            key=bytes(record.send_key),
+        )
+
+
+def verify_in_session_for_test(
+    manager: SessionManager,
+    envelope: dict[str, object],
+    *,
+    expected_peer_role: str | None = None,
+) -> object:
+    """Advance a test receipt ledger without applying an event."""
+    with manager.factory.begin() as session:
+        return manager.verify_in_session(
+            session,
+            envelope,
+            expected_peer_role=expected_peer_role,
+        )
+
+
 class DistributedRuntimeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(
@@ -344,7 +389,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             state={"progress": 50, "stage": "verified"},
         )
         self.assertEqual(len(checkpoint["checksum_sha256"]), 64)
-        envelope = self.worker.sessions.sign(
+        envelope = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=checkpoint["event"],
@@ -381,7 +426,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             str(assignment["body"]["payload"]["assignment_id"]),
             lease_seconds=60,
         )
-        envelope = self.worker.sessions.sign(
+        envelope = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=heartbeat,
@@ -500,7 +545,7 @@ class DistributedRuntimeTests(unittest.TestCase):
 
         # A reconnect may sign the same durable event again. The event ID,
         # rather than transport delivery, is the idempotency authority.
-        reconnect = restarted_worker.sessions.sign(
+        reconnect = sign_unpersisted_for_test(restarted_worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=completion["body"],
@@ -596,7 +641,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             str(first["body"]["payload"]["assignment_id"]), self._executor(calls)
         )
         self.assertEqual(len(calls), 1)
-        stale_event = self.worker.sessions.sign(
+        stale_event = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=old_result["event"],
@@ -618,9 +663,9 @@ class DistributedRuntimeTests(unittest.TestCase):
             worker_id=self.worker_id,
         )
         with self.assertRaisesRegex(SessionError, "sequence_gap"):
-            self.worker.sessions.verify(second)
-        self.assertFalse(self.worker.sessions.verify(first).duplicate)
-        self.assertFalse(self.worker.sessions.verify(second).duplicate)
+            verify_in_session_for_test(self.worker.sessions, second)
+        self.assertFalse(verify_in_session_for_test(self.worker.sessions, first).duplicate)
+        self.assertFalse(verify_in_session_for_test(self.worker.sessions, second).duplicate)
 
     def test_dispatch_is_bound_to_the_session_peer(self) -> None:
         second_factory = self._factory("second-worker")
@@ -669,7 +714,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         accepted = self.worker.accept_assignment(assignment, self._executor([]))
         spoofed_body = dict(accepted["event"])
         spoofed_body["origin_device_id"] = "spoofed-worker"
-        spoofed = self.worker.sessions.sign(
+        spoofed = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=spoofed_body,
@@ -753,7 +798,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             now=issued,
         )
         accepted = self.worker.store.accept_assignment(assignment["body"])
-        receipt = self.worker.sessions.sign(
+        receipt = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=accepted["receipt_event"],
@@ -895,7 +940,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         self.assertEqual(recovered_first, [first])
         self.assertEqual(recovered_again, [first])
         self.assertEqual(first["sequence"], recovered_first[0]["sequence"])
-        self.assertFalse(self.worker.sessions.verify(recovered_first[0]).duplicate)
+        self.assertFalse(verify_in_session_for_test(self.worker.sessions, recovered_first[0]).duplicate)
 
         second_job = self._schedule("distributed:outbox-second")
         second = self.authority.issue_assignment(
@@ -903,7 +948,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             job_id=second_job,
             worker_id=self.worker_id,
         )
-        self.assertFalse(self.worker.sessions.verify(second).duplicate)
+        self.assertFalse(verify_in_session_for_test(self.worker.sessions, second).duplicate)
         self.authority.confirm_event_published(
             self.session_id,
             str(first["body"]["event_id"]),
@@ -938,12 +983,12 @@ class DistributedRuntimeTests(unittest.TestCase):
             str(assignment["body"]["payload"]["assignment_id"]),
             self._executor([]),
         )
-        completion = self.worker.sessions.sign(
+        completion = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=execution["event"],
         )
-        receipt = self.worker.sessions.sign(
+        receipt = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=accepted["receipt_event"],
@@ -965,7 +1010,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             worker_id=self.worker_id,
         )
         accepted = self.worker.store.accept_assignment(assignment["body"])
-        original = self.worker.sessions.sign(
+        original = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=accepted["receipt_event"],
@@ -975,7 +1020,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         conflicting_body["payload"] = dict(conflicting_body["payload"])
         conflicting_body["payload"]["receipt_at"] += 1
         conflicting_body["checksum_sha256"] = event_checksum(conflicting_body)
-        conflicting = self.worker.sessions.sign(
+        conflicting = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=conflicting_body,
@@ -1029,7 +1074,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         acknowledgement_body["payload"] = dict(acknowledgement_body["payload"])
         acknowledgement_body["payload"]["result_sha256"] = "0" * 64
         acknowledgement_body["checksum_sha256"] = event_checksum(acknowledgement_body)
-        invalid = self.authority.sessions.sign(
+        invalid = sign_unpersisted_for_test(self.authority.sessions,
             session_id=self.session_id,
             kind="event",
             body=acknowledgement_body,
@@ -1155,7 +1200,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             key=worker_send_key,
         )
         with self.assertRaisesRegex(ProtocolError, "invalid_signature"):
-            self.worker.sessions.verify(forged_authority_event)
+            verify_in_session_for_test(self.worker.sessions, forged_authority_event)
 
     def test_tampering_gap_and_revocation_are_rejected(self) -> None:
         job_id = self._schedule("distributed:security")
@@ -1169,7 +1214,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         tampered["body"]["payload"] = dict(assignment["body"]["payload"])
         tampered["body"]["payload"]["worker_id"] = "other-worker"
         with self.assertRaises(ProtocolError):
-            self.worker.sessions.verify(tampered)
+            verify_in_session_for_test(self.worker.sessions, tampered)
 
         duplicate_json = (
             b'{"v":1,"v":1,"kind":"assignment","sender_device_id":"phone",'
@@ -1181,7 +1226,7 @@ class DistributedRuntimeTests(unittest.TestCase):
 
         self.authority.sessions.revoke_peer(self.worker_id)
         with self.assertRaises(SessionError):
-            self.authority.sessions.verify(assignment)
+            verify_in_session_for_test(self.authority.sessions, assignment)
 
     def test_stage_one_restart_does_not_resurrect_distributed_pending_work(self) -> None:
         job_id = self._schedule("distributed:restart-reconciliation")
@@ -1267,7 +1312,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             lease_seconds=60,
             now=issued + timedelta(seconds=1),
         )
-        envelope = self.worker.sessions.sign(
+        envelope = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=heartbeat,
@@ -1291,7 +1336,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             lease_seconds=1,
             now=issued,
         )
-        self.worker.sessions.verify(assignment)
+        verify_in_session_for_test(self.worker.sessions, assignment)
         self.worker.store.accept_assignment(assignment["body"])
         self.authority.confirm_event_published(
             self.session_id,
@@ -1329,7 +1374,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             lease_seconds=1,
             now=issued,
         )
-        self.worker.sessions.verify(first)
+        verify_in_session_for_test(self.worker.sessions, first)
         self.worker.store.accept_assignment(first["body"])
         self.authority.confirm_event_published(
             self.session_id,
@@ -1400,7 +1445,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             lease_seconds=60,
             now=issued,
         )
-        self.worker.sessions.verify(first)
+        verify_in_session_for_test(self.worker.sessions, first)
         self.worker.store.accept_assignment(first["body"])
         self.authority.confirm_event_published(
             self.session_id,
@@ -1475,7 +1520,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             lease_seconds=60,
             now=issued,
         )
-        self.worker.sessions.verify(first)
+        verify_in_session_for_test(self.worker.sessions, first)
         self.worker.store.accept_assignment(first["body"])
         self.authority.confirm_event_published(
             self.session_id,
@@ -1565,7 +1610,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             lease_seconds=60,
             now=issued,
         )
-        self.worker.sessions.verify(first)
+        verify_in_session_for_test(self.worker.sessions, first)
         self.worker.store.accept_assignment(first["body"])
         self.authority.confirm_event_published(
             self.session_id,
@@ -1763,7 +1808,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             ).encode("utf-8")
         ).hexdigest()
         gap_body["checksum_sha256"] = event_checksum(gap_body)
-        envelope = self.worker.sessions.sign(
+        envelope = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=gap_body,
@@ -1787,7 +1832,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         invalid["aggregate_id"] = "unrelated-aggregate"
         invalid["aggregate_version"] = 999
         invalid["checksum_sha256"] = event_checksum(invalid)
-        envelope = self.worker.sessions.sign(
+        envelope = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=invalid,
@@ -1811,7 +1856,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         receipt = dict(accepted["receipt_event"])
         receipt["origin_sequence"] = 10
         receipt["checksum_sha256"] = event_checksum(receipt)
-        receipt_envelope = self.worker.sessions.sign(
+        receipt_envelope = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=receipt,
@@ -1821,7 +1866,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         completion = dict(execution["event"])
         completion["origin_sequence"] = 5
         completion["checksum_sha256"] = event_checksum(completion)
-        completion_envelope = self.worker.sessions.sign(
+        completion_envelope = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=completion,
@@ -1857,7 +1902,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             str(assignment["body"]["payload"]["assignment_id"]),
             failing_executor,
         )
-        envelope = self.worker.sessions.sign(
+        envelope = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=execution["event"],
@@ -1928,7 +1973,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             job_id=job_id,
             worker_id=self.worker_id,
         )
-        self.assertFalse(self.worker.sessions.verify(assignment).duplicate)
+        self.assertFalse(verify_in_session_for_test(self.worker.sessions, assignment).duplicate)
         with self.authority_factory() as session:
             authority_session = session.get(DistributedSession, self.session_id)
             authority_send_key = bytes(authority_session.send_key)
@@ -1945,7 +1990,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             SessionError,
             "sequence_reused_with_different_envelope",
         ):
-            self.worker.sessions.verify(conflicting)
+            verify_in_session_for_test(self.worker.sessions, conflicting)
 
     def test_read_only_session_does_not_block_an_explicit_writer(self) -> None:
         with self.authority_factory() as read_session:
@@ -1977,12 +2022,12 @@ class DistributedRuntimeTests(unittest.TestCase):
             str(assignment["body"]["payload"]["assignment_id"]),
             self._executor([]),
         )
-        receipt = self.worker.sessions.sign(
+        receipt = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=accepted["receipt_event"],
         )
-        completion = self.worker.sessions.sign(
+        completion = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=execution["event"],
@@ -2110,6 +2155,145 @@ class DistributedRuntimeTests(unittest.TestCase):
             self.worker.apply_authority_event(reconciliation)["accepted"]
         )
 
+    def test_non_durable_session_state_helpers_are_forbidden(self) -> None:
+        with self.worker_factory() as session:
+            worker_session = session.get(DistributedSession, self.session_id)
+            self.assertIsNotNone(worker_session)
+            initial_send_sequence = int(worker_session.send_sequence)
+            initial_receive_sequence = int(worker_session.receive_sequence)
+        with self.assertRaisesRegex(
+            SessionError,
+            "non_durable_session_signing_forbidden",
+        ):
+            self.worker.sessions.sign(
+                session_id=self.session_id,
+                kind="event",
+                body={
+                    "event_id": str(uuid.uuid4()),
+                    "event_type": "worker.heartbeat",
+                },
+            )
+        with self.worker_factory() as session:
+            worker_session = session.get(DistributedSession, self.session_id)
+            self.assertIsNotNone(worker_session)
+            self.assertEqual(worker_session.send_sequence, initial_send_sequence)
+
+        job_id = self._schedule("distributed:restricted-session-helpers")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        with self.assertRaisesRegex(
+            SessionError,
+            "detached_session_verification_forbidden",
+        ):
+            self.worker.sessions.verify(assignment)
+        with self.worker_factory() as session:
+            worker_session = session.get(DistributedSession, self.session_id)
+            self.assertIsNotNone(worker_session)
+            self.assertEqual(
+                worker_session.receive_sequence,
+                initial_receive_sequence,
+            )
+        accepted = self.worker.accept_assignment(
+            assignment,
+            self._executor([]),
+        )
+        self.assertTrue(accepted["accepted"])
+
+    def test_persisted_envelope_kind_is_derived_from_event_type(self) -> None:
+        job_id = self._schedule("distributed:derived-envelope-kind")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        with self.authority_factory.begin() as session:
+            with self.assertRaisesRegex(
+                SessionError,
+                "envelope_kind_mismatch",
+            ):
+                self.authority.sessions.sign_persisted_in_session(
+                    session,
+                    session_id=self.session_id,
+                    kind="event",
+                    body=assignment["body"],
+                    event_id=str(assignment["body"]["event_id"]),
+                    recipient_device_id=self.worker_id,
+                )
+
+        accepted = self.worker.store.accept_assignment(assignment["body"])
+        receipt_event = accepted["receipt_event"]
+        self.assertIsNotNone(receipt_event)
+        with self.worker_factory.begin() as session:
+            with self.assertRaisesRegex(
+                SessionError,
+                "envelope_kind_mismatch",
+            ):
+                self.worker.sessions.sign_persisted_in_session(
+                    session,
+                    session_id=self.session_id,
+                    kind="assignment",
+                    body=receipt_event,
+                    event_id=str(receipt_event["event_id"]),
+                    recipient_device_id=self.authority_id,
+                )
+            with self.assertRaisesRegex(
+                SessionError,
+                "event_id_mismatch",
+            ):
+                self.worker.sessions.sign_persisted_in_session(
+                    session,
+                    session_id=self.session_id,
+                    kind="event",
+                    body=receipt_event,
+                    event_id=str(uuid.uuid4()),
+                    recipient_device_id=self.authority_id,
+                )
+            envelope = self.worker.sessions.sign_persisted_in_session(
+                session,
+                session_id=self.session_id,
+                kind="event",
+                body=receipt_event,
+                event_id=str(receipt_event["event_id"]),
+                recipient_device_id=self.authority_id,
+            )
+            self.assertEqual(envelope["kind"], "event")
+
+    def test_pending_session_envelope_rejects_kind_body_mismatch(self) -> None:
+        job_id = self._schedule("distributed:corrupt-envelope-kind")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        with self.authority_factory.begin() as session:
+            route = session.scalar(
+                select(SessionOutbox).where(
+                    SessionOutbox.session_id == self.session_id,
+                    SessionOutbox.event_id
+                    == assignment["body"]["event_id"],
+                )
+            )
+            self.assertIsNotNone(route)
+            envelope = json.loads(route.envelope_json)
+            envelope["kind"] = "event"
+            route.envelope_json = json.dumps(
+                envelope,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        with self.assertRaisesRegex(
+            ValueError,
+            "invalid_session_outbox_envelope",
+        ):
+            self.authority.pending_event_envelopes(
+                session_id=self.session_id,
+                kind="event",
+            )
+
     def test_event_pull_rejects_an_inconsistent_envelope_kind(self) -> None:
         job_id = self._schedule("distributed:event-pull-kind")
         assignment = self.authority.issue_assignment(
@@ -2221,7 +2405,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             lease_seconds=1,
             now=issued,
         )
-        self.worker.sessions.verify(first)
+        verify_in_session_for_test(self.worker.sessions, first)
         self.worker.store.accept_assignment(first["body"])
         self.authority.confirm_event_published(
             self.session_id,
@@ -2403,7 +2587,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             lease_seconds=1,
             now=issued,
         )
-        self.worker.sessions.verify(first)
+        verify_in_session_for_test(self.worker.sessions, first)
         self.worker.store.accept_assignment(first["body"])
         self.authority.confirm_event_published(
             self.session_id,
@@ -2439,8 +2623,8 @@ class DistributedRuntimeTests(unittest.TestCase):
         # Authenticate both safety events, but deliberately do not apply them.
         # The replacement is then authenticated as well; the store gate must
         # still prevent overlapping old and new executors.
-        self.worker.sessions.verify(expiry)
-        self.worker.sessions.verify(reconciliation)
+        verify_in_session_for_test(self.worker.sessions, expiry)
+        verify_in_session_for_test(self.worker.sessions, reconciliation)
         calls: list[str] = []
         with self.assertRaisesRegex(
             WorkerStoreError,
@@ -2571,7 +2755,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             now=issued,
         )
         accepted = self.worker.store.accept_assignment(assignment["body"])
-        receipt = self.worker.sessions.sign(
+        receipt = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=accepted["receipt_event"],
@@ -2610,12 +2794,12 @@ class DistributedRuntimeTests(unittest.TestCase):
         self,
     ) -> None:
         body = {"event_id": "sent-at-replay", "value": 1}
-        first = self.worker.sessions.sign(
+        first = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=body,
         )
-        self.assertFalse(self.authority.sessions.verify(first).duplicate)
+        self.assertFalse(verify_in_session_for_test(self.authority.sessions, first).duplicate)
         with self.worker_factory() as session:
             worker_session = session.get(DistributedSession, self.session_id)
             self.assertIsNotNone(worker_session)
@@ -2633,7 +2817,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             SessionError,
             "sequence_reused_with_different_envelope",
         ):
-            self.authority.sessions.verify(conflicting)
+            verify_in_session_for_test(self.authority.sessions, conflicting)
 
     def test_reconciliation_transaction_rolls_back_all_replacement_state(
         self,
@@ -2775,7 +2959,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             worker_id=self.worker_id,
         )
         accepted = self.worker.store.accept_assignment(assignment["body"])
-        receipt = self.worker.sessions.sign(
+        receipt = sign_unpersisted_for_test(self.worker.sessions,
             session_id=self.session_id,
             kind="event",
             body=accepted["receipt_event"],

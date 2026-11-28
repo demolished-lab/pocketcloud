@@ -15,6 +15,11 @@ from pocketcloud.distributed.events import (
     pending_session_envelopes,
 )
 from pocketcloud.distributed.models import DomainEvent, EventOutbox, SessionOutbox
+from pocketcloud.distributed.protocol import (
+    ENVELOPE_KIND_ASSIGNMENT,
+    ENVELOPE_KIND_EVENT,
+    envelope_kind_for_event_body,
+)
 from pocketcloud.distributed.scheduler import Scheduler
 from pocketcloud.distributed.session import SessionError, SessionManager
 from pocketcloud.distributed.worker_store import WorkerStore
@@ -71,12 +76,16 @@ def _validate_event_pull_kind(
     event_types: tuple[str, ...] | None,
 ) -> None:
     """Validate that a filtered event pull cannot request the wrong kind."""
-    if kind not in {"event", "assignment"}:
+    if kind not in {ENVELOPE_KIND_EVENT, ENVELOPE_KIND_ASSIGNMENT}:
         raise ValueError("invalid_envelope_kind")
     if event_types is None:
         return
     expected_kinds = {
-        "assignment" if event_type == "assignment.issued" else "event"
+        (
+            ENVELOPE_KIND_ASSIGNMENT
+            if event_type == "assignment.issued"
+            else ENVELOPE_KIND_EVENT
+        )
         for event_type in event_types
     }
     if len(expected_kinds) != 1:
@@ -156,11 +165,7 @@ def _sign_pending_local_events(
             )
             if recipient != peer_device_id:
                 continue
-            derived_kind = (
-                "assignment"
-                if event.event_type == "assignment.issued"
-                else "event"
-            )
+            derived_kind = envelope_kind_for_event_body(event_document)
             if derived_kind != kind:
                 # The session stream is ordered across envelope kinds too. Do
                 # not expose a later assignment around an earlier event (or
