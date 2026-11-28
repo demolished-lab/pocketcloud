@@ -73,6 +73,15 @@ class WorkerStore:
 
     def accept_assignment(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Durably record an assignment and receipt before any execution."""
+        with self.factory.begin() as session:
+            return self.accept_assignment_in_session(session, body)
+
+    def accept_assignment_in_session(
+        self,
+        session: Session,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Record an assignment in a caller-owned atomic transaction."""
         event = validate_event_body(body)
         if event["event_type"] != "assignment.issued":
             raise WorkerStoreError("not_an_assignment_event")
@@ -114,26 +123,25 @@ class WorkerStore:
             "payload_schema_version"
         ] != descriptor.payload_schema_version:
             raise WorkerStoreError("unsupported_handler_version")
-        with self.factory() as trust_session:
-            trust = trust_session.scalar(
-                select(TrustRecord).where(
-                    TrustRecord.local_device_id == self.worker_device_id,
-                    TrustRecord.peer_device_id == event["origin_device_id"],
-                    TrustRecord.revoked_at.is_(None),
-                )
+        trust = session.scalar(
+            select(TrustRecord).where(
+                TrustRecord.local_device_id == self.worker_device_id,
+                TrustRecord.peer_device_id == event["origin_device_id"],
+                TrustRecord.revoked_at.is_(None),
             )
-            if trust is None or trust.role != "authority":
-                raise WorkerStoreError("authority_not_trusted")
-            try:
-                allowed_handler_values = json.loads(trust.allowed_handlers_json)
-            except (TypeError, json.JSONDecodeError) as exc:
-                raise WorkerStoreError("handler_grant_invalid") from exc
-            if not isinstance(allowed_handler_values, list) or not all(
-                isinstance(value, str) for value in allowed_handler_values
-            ):
-                raise WorkerStoreError("handler_grant_invalid")
-            if str(payload["handler_id"]) not in set(allowed_handler_values):
-                raise WorkerStoreError("handler_not_authorized")
+        )
+        if trust is None or trust.role != "authority":
+            raise WorkerStoreError("authority_not_trusted")
+        try:
+            allowed_handler_values = json.loads(trust.allowed_handlers_json)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise WorkerStoreError("handler_grant_invalid") from exc
+        if not isinstance(allowed_handler_values, list) or not all(
+            isinstance(value, str) for value in allowed_handler_values
+        ):
+            raise WorkerStoreError("handler_grant_invalid")
+        if str(payload["handler_id"]) not in set(allowed_handler_values):
+            raise WorkerStoreError("handler_not_authorized")
         try:
             validated_payload = validate_workload_payload(
                 str(payload["handler_id"]), payload["payload"]
@@ -150,119 +158,118 @@ class WorkerStore:
 
         receipt_event: dict[str, Any] | None = None
         duplicate_assignment = False
-        with self.factory.begin() as session:
-            existing_inbox = session.get(EventInbox, str(event["event_id"]))
-            if existing_inbox is not None:
-                stored = session.get(DomainEvent, str(event["event_id"]))
-                if stored is None or not event_matches_stored(stored, event):
-                    raise WorkerStoreError("event_id_reused_with_different_event")
-                return {"accepted": True, "duplicate": True}
-            timestamp = db_utcnow()
-            assignment = session.get(JobAssignment, str(payload["assignment_id"]))
-            if assignment is None:
-                self._require_applied_reconciliation(session, event, payload)
-                assignment = JobAssignment(
-                    id=str(payload["assignment_id"]),
-                    job_id=str(payload["job_id"]),
-                    worker_id=self.worker_device_id,
-                    lease_id=str(payload["lease_id"]),
-                    lease_epoch=int(payload["lease_epoch"]),
-                    status="received",
-                    issued_at=datetime.fromtimestamp(
-                        int(event["created_at"]), tz=UTC
-                    ).replace(tzinfo=None),
-                    expires_at=datetime.fromtimestamp(expires_at, tz=UTC).replace(
-                        tzinfo=None
-                    ),
-                    completed_at=None,
+        existing_inbox = session.get(EventInbox, str(event["event_id"]))
+        if existing_inbox is not None:
+            stored = session.get(DomainEvent, str(event["event_id"]))
+            if stored is None or not event_matches_stored(stored, event):
+                raise WorkerStoreError("event_id_reused_with_different_event")
+            return {"accepted": True, "duplicate": True}
+        timestamp = db_utcnow()
+        assignment = session.get(JobAssignment, str(payload["assignment_id"]))
+        if assignment is None:
+            self._require_applied_reconciliation(session, event, payload)
+            assignment = JobAssignment(
+                id=str(payload["assignment_id"]),
+                job_id=str(payload["job_id"]),
+                worker_id=self.worker_device_id,
+                lease_id=str(payload["lease_id"]),
+                lease_epoch=int(payload["lease_epoch"]),
+                status="received",
+                issued_at=datetime.fromtimestamp(
+                    int(event["created_at"]), tz=UTC
+                ).replace(tzinfo=None),
+                expires_at=datetime.fromtimestamp(expires_at, tz=UTC).replace(
+                    tzinfo=None
+                ),
+                completed_at=None,
+            )
+            session.add(assignment)
+            attempt = WorkerAttempt(
+                id=str(uuid.uuid4()),
+                assignment_id=assignment.id,
+                job_id=assignment.job_id,
+                worker_id=assignment.worker_id,
+                lease_id=assignment.lease_id,
+                lease_epoch=assignment.lease_epoch,
+                status="received",
+                receipt_at=timestamp,
+                result_json=None,
+                result_sha256=None,
+                error_code=None,
+                acknowledged_at=None,
+                created_at=timestamp,
+                updated_at=timestamp,
+            )
+            session.add(attempt)
+            receipt_event = append_event(
+                session,
+                origin_device_id=self.worker_device_id,
+                event_type="assignment.received",
+                aggregate_id=assignment.id,
+                aggregate_version=assignment.lease_epoch,
+                payload={
+                    "job_id": assignment.job_id,
+                    "assignment_id": assignment.id,
+                    "worker_id": assignment.worker_id,
+                    "lease_id": assignment.lease_id,
+                    "lease_epoch": assignment.lease_epoch,
+                    "receipt_at": _epoch(timestamp),
+                },
+                now=timestamp,
+            )
+        else:
+            duplicate_assignment = True
+            if (
+                assignment.lease_id != payload["lease_id"]
+                or assignment.lease_epoch != payload["lease_epoch"]
+                or assignment.job_id != payload["job_id"]
+            ):
+                raise WorkerStoreError("conflicting_assignment_receipt")
+            issued_event = session.scalar(
+                select(DomainEvent).where(
+                    DomainEvent.event_type == "assignment.issued",
+                    DomainEvent.aggregate_id == assignment.id,
+                    DomainEvent.aggregate_version == assignment.lease_epoch,
                 )
-                session.add(assignment)
-                attempt = WorkerAttempt(
-                    id=str(uuid.uuid4()),
-                    assignment_id=assignment.id,
-                    job_id=assignment.job_id,
-                    worker_id=assignment.worker_id,
-                    lease_id=assignment.lease_id,
-                    lease_epoch=assignment.lease_epoch,
-                    status="received",
-                    receipt_at=timestamp,
-                    result_json=None,
-                    result_sha256=None,
-                    error_code=None,
-                    acknowledged_at=None,
-                    created_at=timestamp,
-                    updated_at=timestamp,
-                )
-                session.add(attempt)
-                receipt_event = append_event(
-                    session,
-                    origin_device_id=self.worker_device_id,
-                    event_type="assignment.received",
-                    aggregate_id=assignment.id,
-                    aggregate_version=assignment.lease_epoch,
-                    payload={
-                        "job_id": assignment.job_id,
-                        "assignment_id": assignment.id,
-                        "worker_id": assignment.worker_id,
-                        "lease_id": assignment.lease_id,
-                        "lease_epoch": assignment.lease_epoch,
-                        "receipt_at": _epoch(timestamp),
-                    },
-                    now=timestamp,
-                )
-            else:
-                duplicate_assignment = True
-                if (
-                    assignment.lease_id != payload["lease_id"]
-                    or assignment.lease_epoch != payload["lease_epoch"]
-                    or assignment.job_id != payload["job_id"]
-                ):
+            )
+            if issued_event is not None:
+                issued_payload = json.loads(issued_event.payload_json)
+                if not isinstance(issued_payload, dict) or issued_payload.get(
+                    "payload_sha256"
+                ) != payload["payload_sha256"]:
                     raise WorkerStoreError("conflicting_assignment_receipt")
-                issued_event = session.scalar(
-                    select(DomainEvent).where(
-                        DomainEvent.event_type == "assignment.issued",
-                        DomainEvent.aggregate_id == assignment.id,
-                        DomainEvent.aggregate_version == assignment.lease_epoch,
-                    )
-                )
-                if issued_event is not None:
-                    issued_payload = json.loads(issued_event.payload_json)
-                    if not isinstance(issued_payload, dict) or issued_payload.get(
-                        "payload_sha256"
-                    ) != payload["payload_sha256"]:
-                        raise WorkerStoreError("conflicting_assignment_receipt")
-                attempt = session.scalar(
-                    select(WorkerAttempt).where(
-                        WorkerAttempt.worker_id == assignment.worker_id,
-                        WorkerAttempt.lease_id == assignment.lease_id,
-                    )
-                )
-            try:
-                validate_remote_origin_sequence(session, event)
-            except ValueError as exc:
-                raise WorkerStoreError(str(exc)) from exc
-            session.add(
-                DomainEvent(
-                    event_id=str(event["event_id"]),
-                    origin_device_id=str(event["origin_device_id"]),
-                    origin_sequence=int(event["origin_sequence"]),
-                    event_type=str(event["event_type"]),
-                    aggregate_id=str(event["aggregate_id"]),
-                    aggregate_version=int(event["aggregate_version"]),
-                    payload_json=canonical_json_text(payload),
-                    checksum_sha256=str(event["checksum_sha256"]),
-                    created_at=datetime.fromtimestamp(
-                        int(event["created_at"]), tz=UTC
-                    ).replace(tzinfo=None),
+            attempt = session.scalar(
+                select(WorkerAttempt).where(
+                    WorkerAttempt.worker_id == assignment.worker_id,
+                    WorkerAttempt.lease_id == assignment.lease_id,
                 )
             )
-            session.add(
-                EventInbox(
-                    event_id=str(event["event_id"]),
-                    received_at=timestamp,
-                    applied_at=timestamp,
-                )
+        try:
+            validate_remote_origin_sequence(session, event)
+        except ValueError as exc:
+            raise WorkerStoreError(str(exc)) from exc
+        session.add(
+            DomainEvent(
+                event_id=str(event["event_id"]),
+                origin_device_id=str(event["origin_device_id"]),
+                origin_sequence=int(event["origin_sequence"]),
+                event_type=str(event["event_type"]),
+                aggregate_id=str(event["aggregate_id"]),
+                aggregate_version=int(event["aggregate_version"]),
+                payload_json=canonical_json_text(payload),
+                checksum_sha256=str(event["checksum_sha256"]),
+                created_at=datetime.fromtimestamp(
+                    int(event["created_at"]), tz=UTC
+                ).replace(tzinfo=None),
             )
+        )
+        session.add(
+            EventInbox(
+                event_id=str(event["event_id"]),
+                received_at=timestamp,
+                applied_at=timestamp,
+            )
+        )
         return {
             "accepted": True,
             "duplicate": duplicate_assignment,
@@ -744,6 +751,15 @@ class WorkerStore:
 
     def acknowledge(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Persist an authority acknowledgement for a worker result."""
+        with self.factory.begin() as session:
+            return self.acknowledge_in_session(session, body)
+
+    def acknowledge_in_session(
+        self,
+        session: Session,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist an acknowledgement in a caller-owned atomic transaction."""
         event = validate_event_body(body)
         if event["event_type"] != "assignment.acknowledged":
             raise WorkerStoreError("not_an_acknowledgement_event")
@@ -771,100 +787,108 @@ class WorkerStore:
             or event["aggregate_version"] != lease_epoch
         ):
             raise WorkerStoreError("acknowledgement_event_aggregate_mismatch")
-        with self.factory.begin() as session:
-            existing = session.get(EventInbox, str(event["event_id"]))
-            if existing is not None:
-                stored = session.get(DomainEvent, str(event["event_id"]))
-                if stored is None or not event_matches_stored(stored, event):
-                    raise WorkerStoreError("event_id_reused_with_different_event")
-                return {"accepted": True, "duplicate": True}
-            timestamp = db_utcnow()
-            attempt = session.scalar(
-                select(WorkerAttempt).where(
-                    WorkerAttempt.assignment_id == str(payload["assignment_id"]),
-                    WorkerAttempt.worker_id == self.worker_device_id,
-                    WorkerAttempt.lease_id == str(payload["lease_id"]),
-                    WorkerAttempt.lease_epoch == int(payload["lease_epoch"]),
-                )
+        existing = session.get(EventInbox, str(event["event_id"]))
+        if existing is not None:
+            stored = session.get(DomainEvent, str(event["event_id"]))
+            if stored is None or not event_matches_stored(stored, event):
+                raise WorkerStoreError("event_id_reused_with_different_event")
+            return {"accepted": True, "duplicate": True}
+        timestamp = db_utcnow()
+        attempt = session.scalar(
+            select(WorkerAttempt).where(
+                WorkerAttempt.assignment_id == str(payload["assignment_id"]),
+                WorkerAttempt.worker_id == self.worker_device_id,
+                WorkerAttempt.lease_id == str(payload["lease_id"]),
+                WorkerAttempt.lease_epoch == int(payload["lease_epoch"]),
             )
-            if attempt is None:
-                raise UnknownAssignmentError("attempt_not_found")
-            if payload["job_id"] != attempt.job_id:
-                raise WorkerStoreError("acknowledgement_job_mismatch")
-            if payload["worker_id"] != self.worker_device_id:
-                raise WorkerStoreError("acknowledgement_worker_mismatch")
-            if payload["result_sha256"] != attempt.result_sha256:
-                raise WorkerStoreError("acknowledgement_result_mismatch")
-            worker_event_id = str(payload["worker_event_id"])
-            completion_event = session.get(DomainEvent, worker_event_id)
-            if completion_event is None or completion_event.event_type != "assignment.completed":
-                raise WorkerStoreError("acknowledgement_completion_event_missing")
-            completion_payload = json.loads(completion_event.payload_json)
-            if not isinstance(completion_payload, dict) or (
-                completion_payload.get("result_sha256")
-                != payload["result_sha256"]
-                or completion_payload.get("assignment_id")
-                != payload["assignment_id"]
-                or completion_payload.get("lease_id")
-                != payload["lease_id"]
-                or completion_payload.get("lease_epoch")
-                != payload["lease_epoch"]
-            ):
-                raise WorkerStoreError("acknowledgement_completion_event_mismatch")
-            attempt.acknowledged_at = timestamp
-            attempt.updated_at = timestamp
-            worker_routes = list(
-                session.scalars(
-                    select(SessionOutbox).where(
-                        SessionOutbox.event_id == worker_event_id,
-                        SessionOutbox.delivered_at.is_(None),
-                    )
-                )
-            )
-            for route in worker_routes:
-                route.delivered_at = timestamp
-            session.flush()
-            remaining_routes = session.scalar(
-                select(func.count(SessionOutbox.id)).where(
+        )
+        if attempt is None:
+            raise UnknownAssignmentError("attempt_not_found")
+        if payload["job_id"] != attempt.job_id:
+            raise WorkerStoreError("acknowledgement_job_mismatch")
+        if payload["worker_id"] != self.worker_device_id:
+            raise WorkerStoreError("acknowledgement_worker_mismatch")
+        if payload["result_sha256"] != attempt.result_sha256:
+            raise WorkerStoreError("acknowledgement_result_mismatch")
+        worker_event_id = str(payload["worker_event_id"])
+        completion_event = session.get(DomainEvent, worker_event_id)
+        if completion_event is None or completion_event.event_type != "assignment.completed":
+            raise WorkerStoreError("acknowledgement_completion_event_missing")
+        completion_payload = json.loads(completion_event.payload_json)
+        if not isinstance(completion_payload, dict) or (
+            completion_payload.get("result_sha256")
+            != payload["result_sha256"]
+            or completion_payload.get("assignment_id")
+            != payload["assignment_id"]
+            or completion_payload.get("lease_id")
+            != payload["lease_id"]
+            or completion_payload.get("lease_epoch")
+            != payload["lease_epoch"]
+        ):
+            raise WorkerStoreError("acknowledgement_completion_event_mismatch")
+        attempt.acknowledged_at = timestamp
+        attempt.updated_at = timestamp
+        worker_routes = list(
+            session.scalars(
+                select(SessionOutbox).where(
                     SessionOutbox.event_id == worker_event_id,
                     SessionOutbox.delivered_at.is_(None),
                 )
             )
-            if int(remaining_routes or 0) == 0:
-                worker_outbox = session.get(EventOutbox, worker_event_id)
-                if worker_outbox is not None and worker_outbox.published_at is None:
-                    worker_outbox.published_at = timestamp
-                    worker_outbox.publish_attempts += 1
-            try:
-                validate_remote_origin_sequence(session, event)
-            except ValueError as exc:
-                raise WorkerStoreError(str(exc)) from exc
-            session.add(
-                DomainEvent(
-                    event_id=str(event["event_id"]),
-                    origin_device_id=str(event["origin_device_id"]),
-                    origin_sequence=int(event["origin_sequence"]),
-                    event_type=str(event["event_type"]),
-                    aggregate_id=str(event["aggregate_id"]),
-                    aggregate_version=int(event["aggregate_version"]),
-                    payload_json=canonical_json_text(payload),
-                    checksum_sha256=str(event["checksum_sha256"]),
-                    created_at=datetime.fromtimestamp(
-                        int(event["created_at"]), tz=UTC
-                    ).replace(tzinfo=None),
-                )
+        )
+        for route in worker_routes:
+            route.delivered_at = timestamp
+        session.flush()
+        remaining_routes = session.scalar(
+            select(func.count(SessionOutbox.id)).where(
+                SessionOutbox.event_id == worker_event_id,
+                SessionOutbox.delivered_at.is_(None),
             )
-            session.add(
-                EventInbox(
-                    event_id=str(event["event_id"]),
-                    received_at=timestamp,
-                    applied_at=timestamp,
-                )
+        )
+        if int(remaining_routes or 0) == 0:
+            worker_outbox = session.get(EventOutbox, worker_event_id)
+            if worker_outbox is not None and worker_outbox.published_at is None:
+                worker_outbox.published_at = timestamp
+                worker_outbox.publish_attempts += 1
+        try:
+            validate_remote_origin_sequence(session, event)
+        except ValueError as exc:
+            raise WorkerStoreError(str(exc)) from exc
+        session.add(
+            DomainEvent(
+                event_id=str(event["event_id"]),
+                origin_device_id=str(event["origin_device_id"]),
+                origin_sequence=int(event["origin_sequence"]),
+                event_type=str(event["event_type"]),
+                aggregate_id=str(event["aggregate_id"]),
+                aggregate_version=int(event["aggregate_version"]),
+                payload_json=canonical_json_text(payload),
+                checksum_sha256=str(event["checksum_sha256"]),
+                created_at=datetime.fromtimestamp(
+                    int(event["created_at"]), tz=UTC
+                ).replace(tzinfo=None),
             )
+        )
+        session.add(
+            EventInbox(
+                event_id=str(event["event_id"]),
+                received_at=timestamp,
+                applied_at=timestamp,
+            )
+        )
         return {"accepted": True, "duplicate": False}
 
     def apply_authority_expiry(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Durably quarantine an assignment fenced by the authority."""
+        with self.factory.begin() as session:
+            return self.apply_authority_expiry_in_session(session, body)
+
+    def apply_authority_expiry_in_session(
+        self,
+        session: Session,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Apply an expiry in a caller-owned atomic transaction."""
         event = validate_event_body(body)
         if event["event_type"] != "assignment.expired":
             raise WorkerStoreError("not_an_expiry_event")
@@ -892,49 +916,57 @@ class WorkerStore:
             or event["aggregate_version"] != lease_epoch
         ):
             raise WorkerStoreError("expiry_event_aggregate_mismatch")
-        with self.factory.begin() as session:
-            existing = session.get(EventInbox, str(event["event_id"]))
-            if existing is not None:
-                stored = session.get(DomainEvent, str(event["event_id"]))
-                if stored is None or not event_matches_stored(stored, event):
-                    raise WorkerStoreError("event_id_reused_with_different_event")
-                return {"accepted": True, "duplicate": True}
-            timestamp = db_utcnow()
-            try:
-                validate_remote_origin_sequence(session, event)
-            except ValueError as exc:
-                raise WorkerStoreError(str(exc)) from exc
-            assignment = session.scalar(
-                select(JobAssignment).where(
-                    JobAssignment.id == str(payload["assignment_id"]),
-                    JobAssignment.worker_id == self.worker_device_id,
-                    JobAssignment.lease_id == str(payload["lease_id"]),
-                    JobAssignment.lease_epoch == lease_epoch,
-                )
+        existing = session.get(EventInbox, str(event["event_id"]))
+        if existing is not None:
+            stored = session.get(DomainEvent, str(event["event_id"]))
+            if stored is None or not event_matches_stored(stored, event):
+                raise WorkerStoreError("event_id_reused_with_different_event")
+            return {"accepted": True, "duplicate": True}
+        timestamp = db_utcnow()
+        try:
+            validate_remote_origin_sequence(session, event)
+        except ValueError as exc:
+            raise WorkerStoreError(str(exc)) from exc
+        assignment = session.scalar(
+            select(JobAssignment).where(
+                JobAssignment.id == str(payload["assignment_id"]),
+                JobAssignment.worker_id == self.worker_device_id,
+                JobAssignment.lease_id == str(payload["lease_id"]),
+                JobAssignment.lease_epoch == lease_epoch,
             )
-            if assignment is None:
-                raise UnknownAssignmentError("assignment_not_found")
-            if payload["job_id"] != assignment.job_id:
-                raise WorkerStoreError("expiry_job_mismatch")
-            assignment.status = "expired"
-            assignment.completed_at = timestamp
-            attempt = session.scalar(
-                select(WorkerAttempt).where(
-                    WorkerAttempt.assignment_id == assignment.id,
-                    WorkerAttempt.worker_id == self.worker_device_id,
-                )
+        )
+        if assignment is None:
+            raise UnknownAssignmentError("assignment_not_found")
+        if payload["job_id"] != assignment.job_id:
+            raise WorkerStoreError("expiry_job_mismatch")
+        assignment.status = "expired"
+        assignment.completed_at = timestamp
+        attempt = session.scalar(
+            select(WorkerAttempt).where(
+                WorkerAttempt.assignment_id == assignment.id,
+                WorkerAttempt.worker_id == self.worker_device_id,
             )
-            if attempt is not None:
-                attempt.status = "needs_reconciliation"
-                attempt.error_code = "assignment_lease_expired"
-                attempt.updated_at = timestamp
-            self._store_remote_event(session, event, timestamp)
+        )
+        if attempt is not None:
+            attempt.status = "needs_reconciliation"
+            attempt.error_code = "assignment_lease_expired"
+            attempt.updated_at = timestamp
+        self._store_remote_event(session, event, timestamp)
         return {"accepted": True, "duplicate": False}
 
     def apply_authority_reconciliation(
         self, body: Mapping[str, Any]
     ) -> dict[str, Any]:
         """Apply the authority's explicit reconciliation decision."""
+        with self.factory.begin() as session:
+            return self.apply_authority_reconciliation_in_session(session, body)
+
+    def apply_authority_reconciliation_in_session(
+        self,
+        session: Session,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Apply reconciliation in a caller-owned atomic transaction."""
         event = validate_event_body(body)
         if event["event_type"] != "assignment.reconciled":
             raise WorkerStoreError("not_a_reconciliation_event")
@@ -969,86 +1001,85 @@ class WorkerStore:
             or event["aggregate_version"] != new_epoch
         ):
             raise WorkerStoreError("reconciliation_event_aggregate_mismatch")
-        with self.factory.begin() as session:
-            existing = session.get(EventInbox, str(event["event_id"]))
-            if existing is not None:
-                stored = session.get(DomainEvent, str(event["event_id"]))
-                if stored is None or not event_matches_stored(stored, event):
-                    raise WorkerStoreError("event_id_reused_with_different_event")
-                return {"accepted": True, "duplicate": True}
-            timestamp = db_utcnow()
-            try:
-                validate_remote_origin_sequence(session, event)
-            except ValueError as exc:
-                raise WorkerStoreError(str(exc)) from exc
-            previous_worker_id = payload["previous_worker_id"]
-            previous_assignment_id = payload["previous_assignment_id"]
-            previous_lease_id = payload["previous_lease_id"]
-            previous_epoch = payload["previous_lease_epoch"]
-            expiry_event_id = payload["expiry_event_id"]
-            reason = payload["reason"]
-            new_lease_id = payload["new_lease_id"]
+        existing = session.get(EventInbox, str(event["event_id"]))
+        if existing is not None:
+            stored = session.get(DomainEvent, str(event["event_id"]))
+            if stored is None or not event_matches_stored(stored, event):
+                raise WorkerStoreError("event_id_reused_with_different_event")
+            return {"accepted": True, "duplicate": True}
+        timestamp = db_utcnow()
+        try:
+            validate_remote_origin_sequence(session, event)
+        except ValueError as exc:
+            raise WorkerStoreError(str(exc)) from exc
+        previous_worker_id = payload["previous_worker_id"]
+        previous_assignment_id = payload["previous_assignment_id"]
+        previous_lease_id = payload["previous_lease_id"]
+        previous_epoch = payload["previous_lease_epoch"]
+        expiry_event_id = payload["expiry_event_id"]
+        reason = payload["reason"]
+        new_lease_id = payload["new_lease_id"]
+        if (
+            isinstance(previous_epoch, bool)
+            or not isinstance(previous_epoch, int)
+            or previous_epoch < 1
+            or new_epoch <= previous_epoch
+            or not isinstance(new_lease_id, str)
+            or not new_lease_id
+            or not isinstance(previous_assignment_id, str)
+            or not previous_assignment_id
+            or reason
+            not in {"lease_expired", "failover", "uncertain_previous_attempt"}
+        ):
+            raise WorkerStoreError("invalid_reconciliation_lease_epoch")
+        if reason == "lease_expired":
             if (
-                isinstance(previous_epoch, bool)
-                or not isinstance(previous_epoch, int)
-                or previous_epoch < 1
-                or new_epoch <= previous_epoch
-                or not isinstance(new_lease_id, str)
-                or not new_lease_id
-                or not isinstance(previous_assignment_id, str)
-                or not previous_assignment_id
-                or reason
-                not in {"lease_expired", "failover", "uncertain_previous_attempt"}
+                not isinstance(expiry_event_id, str)
+                or not expiry_event_id
+                or session.get(EventInbox, expiry_event_id) is None
             ):
-                raise WorkerStoreError("invalid_reconciliation_lease_epoch")
-            if reason == "lease_expired":
-                if (
-                    not isinstance(expiry_event_id, str)
-                    or not expiry_event_id
-                    or session.get(EventInbox, expiry_event_id) is None
-                ):
-                    raise WorkerStoreError("reconciliation_expiry_not_applied")
-                expiry = session.get(DomainEvent, expiry_event_id)
-                if (
-                    expiry is None
-                    or expiry.event_type != "assignment.expired"
-                    or expiry.aggregate_id != previous_assignment_id
-                    or expiry.aggregate_version != previous_epoch
-                ):
-                    raise WorkerStoreError("reconciliation_expiry_not_applied")
-            if previous_worker_id == self.worker_device_id:
-                if not isinstance(previous_lease_id, str) or not previous_lease_id:
-                    raise WorkerStoreError(
-                        "reconciliation_previous_attempt_mismatch"
-                    )
-                previous = session.scalar(
-                    select(JobAssignment).where(
-                        JobAssignment.id == previous_assignment_id,
-                        JobAssignment.worker_id == self.worker_device_id,
-                        JobAssignment.lease_id == previous_lease_id,
-                        JobAssignment.lease_epoch == previous_epoch,
-                    )
+                raise WorkerStoreError("reconciliation_expiry_not_applied")
+            expiry = session.get(DomainEvent, expiry_event_id)
+            if (
+                expiry is None
+                or expiry.event_type != "assignment.expired"
+                or expiry.aggregate_id != previous_assignment_id
+                or expiry.aggregate_version != previous_epoch
+            ):
+                raise WorkerStoreError("reconciliation_expiry_not_applied")
+        if previous_worker_id == self.worker_device_id:
+            if not isinstance(previous_lease_id, str) or not previous_lease_id:
+                raise WorkerStoreError(
+                    "reconciliation_previous_attempt_mismatch"
                 )
-                if previous is None:
-                    raise WorkerStoreError(
-                        "reconciliation_previous_attempt_mismatch"
-                    )
-                previous.status = "expired"
-                previous.completed_at = timestamp
-                previous_attempt = session.scalar(
-                    select(WorkerAttempt).where(
-                        WorkerAttempt.assignment_id == previous.id,
-                        WorkerAttempt.worker_id == self.worker_device_id,
-                    )
+            previous = session.scalar(
+                select(JobAssignment).where(
+                    JobAssignment.id == previous_assignment_id,
+                    JobAssignment.worker_id == self.worker_device_id,
+                    JobAssignment.lease_id == previous_lease_id,
+                    JobAssignment.lease_epoch == previous_epoch,
                 )
-                if previous_attempt is None:
-                    raise WorkerStoreError(
-                        "reconciliation_previous_attempt_mismatch"
-                    )
-                previous_attempt.status = "needs_reconciliation"
-                previous_attempt.error_code = "authority_reconciled_assignment"
-                previous_attempt.updated_at = timestamp
-            self._store_remote_event(session, event, timestamp)
+            )
+            if previous is None:
+                raise WorkerStoreError(
+                    "reconciliation_previous_attempt_mismatch"
+                )
+            previous.status = "expired"
+            previous.completed_at = timestamp
+            previous_attempt = session.scalar(
+                select(WorkerAttempt).where(
+                    WorkerAttempt.assignment_id == previous.id,
+                    WorkerAttempt.worker_id == self.worker_device_id,
+                )
+            )
+            if previous_attempt is None:
+                raise WorkerStoreError(
+                    "reconciliation_previous_attempt_mismatch"
+                )
+            previous_attempt.status = "needs_reconciliation"
+            previous_attempt.error_code = "authority_reconciled_assignment"
+            previous_attempt.updated_at = timestamp
+        self._store_remote_event(session, event, timestamp)
         return {"accepted": True, "duplicate": False}
 
     @staticmethod

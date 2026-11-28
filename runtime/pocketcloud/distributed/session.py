@@ -454,6 +454,120 @@ class SessionManager:
         )
         return envelope
 
+    def verify_in_session(
+        self,
+        session: Session,
+        envelope: Mapping[str, Any],
+        *,
+        expected_peer_role: str | None = None,
+        now_epoch: int | None = None,
+    ) -> SessionVerification:
+        """Authenticate and record one envelope in a caller-owned transaction.
+
+        The caller must hold an explicit write transaction. If event or
+        assignment application later fails, the transaction rolls back the
+        receipt ledger and receive sequence together, so a later envelope
+        cannot overtake the unapplied stream head.
+        """
+        validated = validate_envelope(envelope)
+        record = session.get(DistributedSession, str(validated["session_id"]))
+        if record is None:
+            raise SessionError("session_not_found")
+        # Sample receipt time after BEGIN IMMEDIATE has acquired the writer
+        # reservation.
+        timestamp = (
+            now_epoch
+            if now_epoch is not None
+            else int(datetime.now(UTC).timestamp())
+        )
+        if record.revoked_at is not None:
+            raise SessionError("session_revoked")
+        if _epoch(record.expires_at) <= timestamp:
+            raise SessionError("session_expired")
+        if validated["sender_device_id"] != record.peer_device_id:
+            raise SessionError("unexpected_sender")
+        if int(validated["sent_at"]) > timestamp + MAX_FUTURE_CLOCK_SKEW_SECONDS:
+            raise SessionError("envelope_timestamp_in_future")
+        peer = session.get(TrustedDevice, record.peer_device_id)
+        if peer is None or peer.status != "active" or peer.revoked_at is not None:
+            raise SessionError("peer_not_trusted")
+        trust = session.scalar(
+            select(TrustRecord).where(
+                TrustRecord.local_device_id == record.local_device_id,
+                TrustRecord.peer_device_id == record.peer_device_id,
+                TrustRecord.revoked_at.is_(None),
+            )
+        )
+        if trust is None:
+            raise SessionError("peer_not_trusted")
+        if trust.role != peer.role:
+            raise SessionError("peer_role_mismatch")
+        if expected_peer_role is not None and trust.role != expected_peer_role:
+            raise SessionError("peer_role_mismatch")
+
+        key = bytes(record.receive_key)
+        authenticated = verify_envelope(validated, key=key)
+        envelope_hash = sha256_hex(
+            canonical_json_text(dict(authenticated)).encode("utf-8")
+        )
+        receipt = session.scalar(
+            select(SessionReceipt).where(
+                SessionReceipt.session_id == record.id,
+                SessionReceipt.sequence == int(validated["sequence"]),
+            )
+        )
+        if receipt is not None:
+            if (
+                not hmac.compare_digest(
+                    receipt.body_sha256,
+                    str(validated["body_sha256"]),
+                )
+                or not hmac.compare_digest(
+                    receipt.envelope_sha256,
+                    envelope_hash,
+                )
+            ):
+                raise SessionError("sequence_reused_with_different_envelope")
+            return SessionVerification(
+                envelope=SignedEnvelope(authenticated), duplicate=True
+            )
+
+        sequence = int(validated["sequence"])
+        if sequence != record.receive_sequence + 1:
+            raise SessionError("session_sequence_gap")
+        record.receive_sequence = sequence
+        record.last_seen_at = db_utcnow()
+        session.add(
+            SessionReceipt(
+                session_id=record.id,
+                sequence=sequence,
+                body_sha256=str(authenticated["body_sha256"]),
+                envelope_sha256=envelope_hash,
+                received_at=record.last_seen_at,
+            )
+        )
+        cursor = session.scalar(
+            select(PeerCursor).where(
+                PeerCursor.local_device_id == record.local_device_id,
+                PeerCursor.peer_device_id == record.peer_device_id,
+            )
+        )
+        if cursor is None:
+            session.add(
+                PeerCursor(
+                    local_device_id=record.local_device_id,
+                    peer_device_id=record.peer_device_id,
+                    last_sequence=sequence,
+                    updated_at=record.last_seen_at,
+                )
+            )
+        else:
+            cursor.last_sequence = sequence
+            cursor.updated_at = record.last_seen_at
+        return SessionVerification(
+            envelope=SignedEnvelope(authenticated), duplicate=False
+        )
+
     def verify(
         self,
         envelope: Mapping[str, Any],
@@ -463,96 +577,9 @@ class SessionManager:
     ) -> SessionVerification:
         validated = validate_envelope(envelope)
         with self.factory.begin() as session:
-            record = session.get(DistributedSession, str(validated["session_id"]))
-            if record is None:
-                raise SessionError("session_not_found")
-            # Sample receipt time after BEGIN IMMEDIATE has acquired the
-            # writer reservation.
-            timestamp = now_epoch if now_epoch is not None else int(datetime.now(UTC).timestamp())
-            if record.revoked_at is not None:
-                raise SessionError("session_revoked")
-            if _epoch(record.expires_at) <= timestamp:
-                raise SessionError("session_expired")
-            if validated["sender_device_id"] != record.peer_device_id:
-                raise SessionError("unexpected_sender")
-            if int(validated["sent_at"]) > timestamp + MAX_FUTURE_CLOCK_SKEW_SECONDS:
-                raise SessionError("envelope_timestamp_in_future")
-            peer = session.get(TrustedDevice, record.peer_device_id)
-            if peer is None or peer.status != "active" or peer.revoked_at is not None:
-                raise SessionError("peer_not_trusted")
-            trust = session.scalar(
-                select(TrustRecord).where(
-                    TrustRecord.local_device_id == record.local_device_id,
-                    TrustRecord.peer_device_id == record.peer_device_id,
-                    TrustRecord.revoked_at.is_(None),
-                )
-            )
-            if trust is None:
-                raise SessionError("peer_not_trusted")
-            if trust.role != peer.role:
-                raise SessionError("peer_role_mismatch")
-            if expected_peer_role is not None and trust.role != expected_peer_role:
-                raise SessionError("peer_role_mismatch")
-
-            key = bytes(record.receive_key)
-            authenticated = verify_envelope(validated, key=key)
-            envelope_hash = sha256_hex(
-                canonical_json_text(dict(authenticated)).encode("utf-8")
-            )
-            receipt = session.scalar(
-                select(SessionReceipt).where(
-                    SessionReceipt.session_id == record.id,
-                    SessionReceipt.sequence == int(validated["sequence"]),
-                )
-            )
-            if receipt is not None:
-                if (
-                    not hmac.compare_digest(
-                        receipt.body_sha256,
-                        str(validated["body_sha256"]),
-                    )
-                    or not hmac.compare_digest(
-                        receipt.envelope_sha256,
-                        envelope_hash,
-                    )
-                ):
-                    raise SessionError("sequence_reused_with_different_envelope")
-                return SessionVerification(
-                    envelope=SignedEnvelope(authenticated), duplicate=True
-                )
-
-            sequence = int(validated["sequence"])
-            if sequence != record.receive_sequence + 1:
-                raise SessionError("session_sequence_gap")
-            record.receive_sequence = sequence
-            record.last_seen_at = db_utcnow()
-            session.add(
-                SessionReceipt(
-                    session_id=record.id,
-                    sequence=sequence,
-                    body_sha256=str(authenticated["body_sha256"]),
-                    envelope_sha256=envelope_hash,
-                    received_at=record.last_seen_at,
-                )
-            )
-            cursor = session.scalar(
-                select(PeerCursor).where(
-                    PeerCursor.local_device_id == record.local_device_id,
-                    PeerCursor.peer_device_id == record.peer_device_id,
-                )
-            )
-            if cursor is None:
-                session.add(
-                    PeerCursor(
-                        local_device_id=record.local_device_id,
-                        peer_device_id=record.peer_device_id,
-                        last_sequence=sequence,
-                        updated_at=record.last_seen_at,
-                    )
-                )
-            else:
-                cursor.last_sequence = sequence
-                cursor.updated_at = record.last_seen_at
-            return SessionVerification(
-                envelope=SignedEnvelope(authenticated), duplicate=False
+            return self.verify_in_session(
+                session,
+                validated,
+                expected_peer_role=expected_peer_role,
+                now_epoch=now_epoch,
             )

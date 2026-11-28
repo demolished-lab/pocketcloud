@@ -776,60 +776,74 @@ class AuthorityStore:
         self, body: Mapping[str, Any], *, now: datetime | None = None
     ) -> dict[str, Any]:
         """Apply one authenticated worker event idempotently."""
-        event = validate_event_body(body)
         with self.factory.begin() as session:
-            existing = session.get(EventInbox, str(event["event_id"]))
-            if existing is not None:
-                stored = session.get(DomainEvent, str(event["event_id"]))
-                if stored is None or not event_matches_stored(stored, event):
-                    raise AuthorityError("event_id_reused_with_different_event")
-                return {"accepted": True, "duplicate": True}
-            # The transaction has now acquired the writer reservation. Sample
-            # receipt time after that point so a blocked writer cannot commit
-            # an event using a stale lease decision.
-            timestamp = db_utcnow(now)
-            try:
-                validate_remote_origin_sequence(session, event)
-            except ValueError as exc:
-                raise AuthorityError(str(exc)) from exc
-            remote = DomainEvent(
+            return self.apply_worker_event_in_session(
+                session,
+                body,
+                now=now,
+            )
+
+    def apply_worker_event_in_session(
+        self,
+        session: Session,
+        body: Mapping[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Apply one worker event in a caller-owned atomic transaction."""
+        event = validate_event_body(body)
+        existing = session.get(EventInbox, str(event["event_id"]))
+        if existing is not None:
+            stored = session.get(DomainEvent, str(event["event_id"]))
+            if stored is None or not event_matches_stored(stored, event):
+                raise AuthorityError("event_id_reused_with_different_event")
+            return {"accepted": True, "duplicate": True}
+        # The transaction has now acquired the writer reservation. Sample
+        # receipt time after that point so a blocked writer cannot commit
+        # an event using a stale lease decision.
+        timestamp = db_utcnow(now)
+        try:
+            validate_remote_origin_sequence(session, event)
+        except ValueError as exc:
+            raise AuthorityError(str(exc)) from exc
+        remote = DomainEvent(
+            event_id=str(event["event_id"]),
+            origin_device_id=str(event["origin_device_id"]),
+            origin_sequence=int(event["origin_sequence"]),
+            event_type=str(event["event_type"]),
+            aggregate_id=str(event["aggregate_id"]),
+            aggregate_version=int(event["aggregate_version"]),
+            payload_json=canonical_json_text(event["payload"]),
+            checksum_sha256=str(event["checksum_sha256"]),
+            created_at=datetime.fromtimestamp(
+                int(event["created_at"]), tz=UTC
+            ).replace(tzinfo=None),
+        )
+        session.add(remote)
+        session.add(
+            EventInbox(
                 event_id=str(event["event_id"]),
-                origin_device_id=str(event["origin_device_id"]),
-                origin_sequence=int(event["origin_sequence"]),
-                event_type=str(event["event_type"]),
-                aggregate_id=str(event["aggregate_id"]),
-                aggregate_version=int(event["aggregate_version"]),
-                payload_json=canonical_json_text(event["payload"]),
-                checksum_sha256=str(event["checksum_sha256"]),
-                created_at=datetime.fromtimestamp(
-                    int(event["created_at"]), tz=UTC
-                ).replace(tzinfo=None),
+                received_at=timestamp,
+                applied_at=timestamp,
             )
-            session.add(remote)
-            session.add(
-                EventInbox(
-                    event_id=str(event["event_id"]),
-                    received_at=timestamp,
-                    applied_at=timestamp,
-                )
-            )
-            event_type = str(event["event_type"])
-            if event_type == "capability.registered":
-                self._apply_capability_event(session, event, timestamp)
-            elif event_type == "assignment.received":
-                self._apply_receipt_event(session, event, timestamp)
-            elif event_type == "assignment.completed":
-                self._apply_completion_event(session, event, timestamp)
-            elif event_type == "assignment.checkpointed":
-                self._apply_checkpoint_event(session, event, timestamp)
-            elif event_type == "assignment.failed":
-                self._apply_failure_event(session, event, timestamp)
-            elif event_type == "worker.heartbeat":
-                self._apply_heartbeat_event(session, event, timestamp)
-            elif event_type == "worker.attempt_interrupted":
-                self._apply_interruption_event(session, event, timestamp)
-            else:
-                raise AuthorityError("unsupported_worker_event")
+        )
+        event_type = str(event["event_type"])
+        if event_type == "capability.registered":
+            self._apply_capability_event(session, event, timestamp)
+        elif event_type == "assignment.received":
+            self._apply_receipt_event(session, event, timestamp)
+        elif event_type == "assignment.completed":
+            self._apply_completion_event(session, event, timestamp)
+        elif event_type == "assignment.checkpointed":
+            self._apply_checkpoint_event(session, event, timestamp)
+        elif event_type == "assignment.failed":
+            self._apply_failure_event(session, event, timestamp)
+        elif event_type == "worker.heartbeat":
+            self._apply_heartbeat_event(session, event, timestamp)
+        elif event_type == "worker.attempt_interrupted":
+            self._apply_interruption_event(session, event, timestamp)
+        else:
+            raise AuthorityError("unsupported_worker_event")
         return {"accepted": True, "duplicate": False}
 
     def _apply_capability_event(

@@ -290,16 +290,18 @@ class AuthorityNode:
     def accept_worker_event(
         self, envelope: Mapping[str, Any]
     ) -> dict[str, Any]:
-        verification = self.sessions.verify(
-            envelope,
-            expected_peer_role="worker",
-        )
-        body = verification.envelope.body
-        if verification.envelope.kind != "event":
-            raise SessionError("unexpected_envelope_kind")
-        if body.get("origin_device_id") != verification.envelope.sender_device_id:
-            raise SessionError("event_origin_mismatch")
-        result = self.store.apply_worker_event(body)
+        with self.factory.begin() as session:
+            verification = self.sessions.verify_in_session(
+                session,
+                envelope,
+                expected_peer_role="worker",
+            )
+            body = verification.envelope.body
+            if verification.envelope.kind != "event":
+                raise SessionError("unexpected_envelope_kind")
+            if body.get("origin_device_id") != verification.envelope.sender_device_id:
+                raise SessionError("event_origin_mismatch")
+            result = self.store.apply_worker_event_in_session(session, body)
         result["session_duplicate"] = verification.duplicate
         return result
 
@@ -364,16 +366,18 @@ class WorkerNode:
         envelope: Mapping[str, Any],
         executor: Callable[[str, Mapping[str, Any], str, str], dict[str, Any]],
     ) -> dict[str, Any]:
-        verification = self.sessions.verify(
-            envelope,
-            expected_peer_role="authority",
-        )
-        body = verification.envelope.body
-        if verification.envelope.kind != "assignment":
-            raise SessionError("unexpected_envelope_kind")
-        if body.get("origin_device_id") != verification.envelope.sender_device_id:
-            raise SessionError("event_origin_mismatch")
-        accepted = self.store.accept_assignment(body)
+        with self.factory.begin() as session:
+            verification = self.sessions.verify_in_session(
+                session,
+                envelope,
+                expected_peer_role="authority",
+            )
+            body = verification.envelope.body
+            if verification.envelope.kind != "assignment":
+                raise SessionError("unexpected_envelope_kind")
+            if body.get("origin_device_id") != verification.envelope.sender_device_id:
+                raise SessionError("event_origin_mismatch")
+            accepted = self.store.accept_assignment_in_session(session, body)
         if accepted["duplicate"]:
             return {"accepted": True, "duplicate": True, "executed": False}
         assignment_id = str(verification.envelope.body["payload"]["assignment_id"])
@@ -436,23 +440,29 @@ class WorkerNode:
     def apply_authority_event(
         self, envelope: Mapping[str, Any]
     ) -> dict[str, Any]:
-        verification = self.sessions.verify(
-            envelope,
-            expected_peer_role="authority",
-        )
-        body = verification.envelope.body
-        if verification.envelope.kind != "event":
-            raise SessionError("unexpected_envelope_kind")
-        if body.get("origin_device_id") != verification.envelope.sender_device_id:
-            raise SessionError("event_origin_mismatch")
-        event_type = str(body.get("event_type"))
-        if event_type == "assignment.acknowledged":
-            result = self.store.acknowledge(body)
-        elif event_type == "assignment.expired":
-            result = self.store.apply_authority_expiry(body)
-        elif event_type == "assignment.reconciled":
-            result = self.store.apply_authority_reconciliation(body)
-        else:
-            raise SessionError("unsupported_authority_event")
+        with self.factory.begin() as session:
+            verification = self.sessions.verify_in_session(
+                session,
+                envelope,
+                expected_peer_role="authority",
+            )
+            body = verification.envelope.body
+            if verification.envelope.kind != "event":
+                raise SessionError("unexpected_envelope_kind")
+            if body.get("origin_device_id") != verification.envelope.sender_device_id:
+                raise SessionError("event_origin_mismatch")
+            event_type = str(body.get("event_type"))
+            if event_type == "assignment.acknowledged":
+                result = self.store.acknowledge_in_session(session, body)
+            elif event_type == "assignment.expired":
+                result = self.store.apply_authority_expiry_in_session(
+                    session, body
+                )
+            elif event_type == "assignment.reconciled":
+                result = self.store.apply_authority_reconciliation_in_session(
+                    session, body
+                )
+            else:
+                raise SessionError("unsupported_authority_event")
         result["session_duplicate"] = verification.duplicate
         return result

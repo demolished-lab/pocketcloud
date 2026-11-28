@@ -1645,6 +1645,153 @@ class DistributedRuntimeTests(unittest.TestCase):
         self.assertTrue(created)
         self.assertEqual(self.authority.store.job_state(job_id)["status"], "pending")
 
+    def test_failed_event_application_does_not_advance_session_sequence(
+        self,
+    ) -> None:
+        job_id = self._schedule("distributed:atomic-inbound-receipt")
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+        )
+        accepted = self.worker.store.accept_assignment(assignment["body"])
+        execution = self.worker.store.execute_assignment(
+            str(assignment["body"]["payload"]["assignment_id"]),
+            self._executor([]),
+        )
+        receipt = self.worker.sessions.sign(
+            session_id=self.session_id,
+            kind="event",
+            body=accepted["receipt_event"],
+        )
+        completion = self.worker.sessions.sign(
+            session_id=self.session_id,
+            kind="event",
+            body=execution["event"],
+        )
+
+        with mock.patch(
+            "pocketcloud.distributed.authority.AuthorityStore._apply_receipt_event",
+            side_effect=RuntimeError("injected_receipt_failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "injected_receipt_failure"):
+                self.authority.accept_worker_event(receipt)
+
+        # The failed receipt must remain the session-stream head. A later
+        # completion cannot overtake it merely because authentication was
+        # recorded in an earlier transaction.
+        with self.assertRaisesRegex(SessionError, "session_sequence_gap"):
+            self.authority.accept_worker_event(completion)
+        self.assertNotEqual(
+            self.authority.store.job_state(job_id)["status"],
+            "completed",
+        )
+
+        self.assertTrue(self.authority.accept_worker_event(receipt)["accepted"])
+        self.assertTrue(self.authority.accept_worker_event(completion)["accepted"])
+        self.assertEqual(
+            self.authority.store.job_state(job_id)["status"],
+            "completed",
+        )
+
+    def test_failed_assignment_application_rolls_back_its_session_receipt(
+        self,
+    ) -> None:
+        first_job_id = self._schedule("distributed:atomic-assignment-first")
+        first = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=first_job_id,
+            worker_id=self.worker_id,
+        )
+        with mock.patch(
+            "pocketcloud.distributed.worker_store.WorkerStore.accept_assignment_in_session",
+            side_effect=RuntimeError("injected_assignment_failure"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "injected_assignment_failure",
+            ):
+                self.worker.accept_assignment(first, self._executor([]))
+
+        second_job_id = self._schedule("distributed:atomic-assignment-second")
+        second = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=second_job_id,
+            worker_id=self.worker_id,
+        )
+        with self.assertRaisesRegex(SessionError, "session_sequence_gap"):
+            self.worker.accept_assignment(second, self._executor([]))
+
+        accepted = self.worker.accept_assignment(first, self._executor([]))
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(
+            self.worker.store.attempt_state(
+                str(first["body"]["payload"]["assignment_id"])
+            )["status"],
+            "completed",
+        )
+
+    def test_failed_worker_event_application_rolls_back_its_session_receipt(
+        self,
+    ) -> None:
+        job_id = self._schedule("distributed:atomic-worker-expiry")
+        issued = datetime.now(UTC)
+        assignment = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            lease_seconds=1,
+            now=issued,
+        )
+        self.worker.accept_assignment(assignment, self._executor([]))
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(assignment["body"]["event_id"]),
+        )
+        self.assertTrue(
+            self.authority.store.expire_lease(
+                job_id,
+                now=issued + timedelta(seconds=5),
+            )
+        )
+        self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            lease_seconds=60,
+            allow_reconciliation=True,
+            now=issued + timedelta(seconds=5),
+        )
+        expiry = self.authority.pending_event_envelopes(
+            session_id=self.session_id,
+            limit=1,
+        )[0]
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(expiry["body"]["event_id"]),
+        )
+        reconciliation = self.authority.pending_event_envelopes(
+            session_id=self.session_id,
+            limit=1,
+        )[0]
+
+        with mock.patch(
+            "pocketcloud.distributed.worker_store.WorkerStore._store_remote_event",
+            side_effect=RuntimeError("injected_worker_expiry_failure"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "injected_worker_expiry_failure",
+            ):
+                self.worker.apply_authority_event(expiry)
+        with self.assertRaisesRegex(SessionError, "session_sequence_gap"):
+            self.worker.apply_authority_event(reconciliation)
+
+        self.assertTrue(self.worker.apply_authority_event(expiry)["accepted"])
+        self.assertTrue(
+            self.worker.apply_authority_event(reconciliation)["accepted"]
+        )
+
     def test_event_pull_rejects_an_inconsistent_envelope_kind(self) -> None:
         job_id = self._schedule("distributed:event-pull-kind")
         assignment = self.authority.issue_assignment(
