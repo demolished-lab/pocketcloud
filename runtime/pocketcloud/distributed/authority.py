@@ -82,6 +82,23 @@ def _epoch(value: datetime) -> int:
     return int(value.timestamp())
 
 
+def _stored_event_body(event: DomainEvent) -> dict[str, Any]:
+    """Serialize a previously committed event without changing its identity."""
+    return event_body(
+        {
+            "event_id": event.event_id,
+            "origin_device_id": event.origin_device_id,
+            "origin_sequence": event.origin_sequence,
+            "event_type": event.event_type,
+            "aggregate_id": event.aggregate_id,
+            "aggregate_version": event.aggregate_version,
+            "payload": json.loads(event.payload_json),
+            "created_at": event.created_at,
+            "checksum_sha256": event.checksum_sha256,
+        }
+    )
+
+
 def _parse_timestamp(value: Any) -> datetime:
     if not isinstance(value, str):
         raise InvalidWorkloadError("invalid_capability_timestamp")
@@ -425,6 +442,7 @@ class AuthorityStore:
                 raise AuthorityError("job_not_assignable")
             reconciliation_required = distributed.status == "needs_reconciliation"
             previous_expiry_event = None
+            previous_issued_event = None
             if reconciliation_required:
                 if (
                     previous_assignment is None
@@ -459,6 +477,17 @@ class AuthorityStore:
                         DomainEvent.aggregate_version == previous_lease_epoch,
                     )
                 )
+                if previous_expiry_event is not None and previous_worker_id == worker_id:
+                    previous_issued_event = session.scalar(
+                        select(DomainEvent).where(
+                            DomainEvent.origin_device_id == self.authority_device_id,
+                            DomainEvent.event_type == "assignment.issued",
+                            DomainEvent.aggregate_id == previous_assignment_id,
+                            DomainEvent.aggregate_version == previous_lease_epoch,
+                        )
+                    )
+                    if previous_issued_event is None:
+                        raise AuthorityError("reconciliation_assignment_event_missing")
             capability = session.get(WorkerCapability, worker_id)
             if capability is None or capability.expires_at <= timestamp:
                 raise AuthorityError("worker_capability_unavailable")
@@ -543,35 +572,50 @@ class AuthorityStore:
             if reconciliation_required:
                 if (
                     previous_expiry_event is not None
+                    and previous_issued_event is not None
                     and previous_worker_id == worker_id
                 ):
-                    # If connectivity rotated to a new session while the old
-                    # lease was active, carry the exact expiry event onto that
-                    # session before the reconciliation decision. The worker
-                    # must observe expiry, reconciliation, and replacement in
-                    # one origin-ordered causal chain.
-                    expiry_body = event_body(
-                        {
-                            "event_id": previous_expiry_event.event_id,
-                            "origin_device_id": previous_expiry_event.origin_device_id,
-                            "origin_sequence": previous_expiry_event.origin_sequence,
-                            "event_type": previous_expiry_event.event_type,
-                            "aggregate_id": previous_expiry_event.aggregate_id,
-                            "aggregate_version": previous_expiry_event.aggregate_version,
-                            "payload": json.loads(previous_expiry_event.payload_json),
-                            "created_at": previous_expiry_event.created_at,
-                            "checksum_sha256": previous_expiry_event.checksum_sha256,
-                        }
+                    # A rotated worker may have missed the original assignment
+                    # as well as its expiry. Carry both exact historical events
+                    # before the reconciliation and replacement. Never append
+                    # unseen history behind a later origin on the target stream.
+                    routed_events = session.execute(
+                        select(
+                            SessionOutbox.event_id,
+                            DomainEvent.origin_sequence,
+                        )
+                        .join(
+                            DomainEvent,
+                            DomainEvent.event_id == SessionOutbox.event_id,
+                        )
+                        .where(SessionOutbox.session_id == session_id)
+                    ).all()
+                    routed_event_ids = {row.event_id for row in routed_events}
+                    routed_origins = [int(row.origin_sequence) for row in routed_events]
+                    historical_events = (
+                        (previous_issued_event, "assignment"),
+                        (previous_expiry_event, "event"),
                     )
-                    self.sessions.sign_persisted_in_session(
-                        session,
-                        session_id=session_id,
-                        kind="event",
-                        body=expiry_body,
-                        event_id=str(previous_expiry_event.event_id),
-                        recipient_device_id=worker_id,
-                        sent_at=_epoch(timestamp),
-                    )
+                    for historical_event, _kind in historical_events:
+                        if historical_event.event_id in routed_event_ids:
+                            continue
+                        if any(
+                            origin >= int(historical_event.origin_sequence)
+                            for origin in routed_origins
+                        ):
+                            raise AuthorityError(
+                                "reconciliation_history_unreplayable"
+                            )
+                    for historical_event, historical_kind in historical_events:
+                        self.sessions.sign_persisted_in_session(
+                            session,
+                            session_id=session_id,
+                            kind=historical_kind,
+                            body=_stored_event_body(historical_event),
+                            event_id=str(historical_event.event_id),
+                            recipient_device_id=worker_id,
+                            sent_at=_epoch(timestamp),
+                        )
                 reason = (
                     "lease_expired"
                     if (

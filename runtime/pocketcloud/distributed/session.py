@@ -531,6 +531,7 @@ class SessionManager:
             select(PeerCursor).where(
                 PeerCursor.local_device_id == record.local_device_id,
                 PeerCursor.peer_device_id == record.peer_device_id,
+                PeerCursor.session_id == record.id,
             )
         )
         if cursor is None:
@@ -538,6 +539,7 @@ class SessionManager:
                 PeerCursor(
                     local_device_id=record.local_device_id,
                     peer_device_id=record.peer_device_id,
+                    session_id=record.id,
                     last_sequence=sequence,
                     updated_at=record.last_seen_at,
                 )

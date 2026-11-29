@@ -22,7 +22,7 @@ from pocketcloud.distributed.protocol import (
 )
 from pocketcloud.distributed.scheduler import Scheduler
 from pocketcloud.distributed.session import SessionError, SessionManager
-from pocketcloud.distributed.worker_store import WorkerStore
+from pocketcloud.distributed.worker_store import WorkerStore, WorkerStoreError
 
 
 def _epoch(value: datetime) -> int:
@@ -220,12 +220,18 @@ class AuthorityNode:
         allow_reconciliation: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any]:
+        """Persist an assignment and return the exact sendable stream head.
+
+        Reconciliation may require older assignment/event envelopes first. The
+        returned value is therefore always the oldest pending envelope across
+        both kinds, never a later replacement that would cause a sequence gap.
+        """
         self.sessions.assert_session_peer(
             session_id,
             worker_id,
             expected_role="worker",
         )
-        return self.store.issue_assignment(
+        replacement = self.store.issue_assignment(
             session_id=session_id,
             job_id=job_id,
             worker_id=worker_id,
@@ -233,6 +239,15 @@ class AuthorityNode:
             allow_reconciliation=allow_reconciliation,
             now=now,
         )
+        pending = pending_session_envelopes(
+            self.factory,
+            session_id,
+            kind=None,
+            limit=1,
+        )
+        # A concurrent transport may have confirmed every pending route after
+        # issuance. The exact persisted replacement remains safe as a replay.
+        return pending[0] if pending else replacement
 
     def pending_assignment_envelopes(
         self,
@@ -259,7 +274,7 @@ class AuthorityNode:
         session_id: str,
         lease_seconds: int = 60,
     ) -> dict[str, Any] | None:
-        """Schedule the highest-priority eligible pending job, if any."""
+        """Schedule eligible work and return the sendable session stream head."""
         worker_id = self.sessions.session_peer_device_id(
             session_id,
             expected_role="worker",
@@ -391,7 +406,24 @@ class WorkerNode:
                 "executed": False,
             }
         assignment_id = str(verification.envelope.body["payload"]["assignment_id"])
-        execution = self.store.execute_assignment(assignment_id, executor)
+        try:
+            execution = self.store.execute_assignment(assignment_id, executor)
+        except WorkerStoreError as exc:
+            if str(exc) != "assignment_lease_expired":
+                raise
+            # Acceptance and the session receipt already committed. An expired
+            # historical assignment is durably received but must not execute;
+            # its following expiry/reconciliation envelopes can still drain.
+            return {
+                **accepted,
+                "accepted": True,
+                "duplicate": False,
+                "session_duplicate": verification.duplicate,
+                "executed": False,
+                "assignment_id": assignment_id,
+                "status": "lease_expired",
+                "error_code": "assignment_lease_expired",
+            }
         return {
             **accepted,
             "accepted": True,

@@ -45,6 +45,24 @@ jobs:
               files("pocketcloud") / "migrations" / "0002_distributed_runtime.sql"
           )
           assert distributed_migration.is_file(), distributed_migration
+          watermark_migration = (
+              files("pocketcloud")
+              / "migrations"
+              / "0003_worker_lease_watermarks.sql"
+          )
+          assert watermark_migration.is_file(), watermark_migration
+          watermark_backfill_migration = (
+              files("pocketcloud")
+              / "migrations"
+              / "0004_backfill_worker_lease_epoch_watermarks.sql"
+          )
+          assert watermark_backfill_migration.is_file(), watermark_backfill_migration
+          session_cursor_migration = (
+              files("pocketcloud")
+              / "migrations"
+              / "0005_scope_peer_cursors_to_sessions.sql"
+          )
+          assert session_cursor_migration.is_file(), session_cursor_migration
           PY
           "$RUNNER_TEMP/runtime-wheel-venv/bin/pocketcloud" --help > /dev/null
           "$RUNNER_TEMP/runtime-wheel-venv/bin/pocketcloud-worker" --help > /dev/null

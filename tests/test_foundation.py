@@ -230,6 +230,17 @@ class FoundationTests(unittest.TestCase):
                                 (("job_id",), "jobs", ("id",), "CASCADE")
                             )
                         self.assertEqual(actual_foreign_keys, expected_foreign_keys)
+                        if table_name == "peer_cursors":
+                            unique_constraints = {
+                                tuple(item["column_names"])
+                                for item in inspector.get_unique_constraints(
+                                    table_name
+                                )
+                            }
+                            self.assertIn(
+                                ("local_device_id", "peer_device_id", "session_id"),
+                                unique_constraints,
+                            )
             finally:
                 engine.dispose()
 
@@ -328,6 +339,89 @@ class FoundationTests(unittest.TestCase):
             finally:
                 engine.dispose()
 
+    def test_session_scoped_peer_cursor_migration_backfills_per_session_state(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="pocketcloud-peer-cursor-") as raw_directory:
+            root = Path(raw_directory)
+            migration_directory = root / "migrations"
+            migration_directory.mkdir()
+            source_directory = (
+                REPOSITORY_ROOT / "runtime" / "pocketcloud" / "migrations"
+            )
+            for version in (1, 2, 3, 4):
+                source = next(source_directory.glob(f"{version:04d}_*.sql"))
+                shutil.copyfile(source, migration_directory / source.name)
+
+            database_path = root / "state.sqlite3"
+            engine = create_sqlite_engine(
+                URL.create("sqlite", database=str(database_path))
+            )
+            try:
+                self.assertEqual(apply_migrations(engine, migration_directory), 4)
+                with engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        "INSERT INTO distributed_devices ("
+                        "id, name, role, status, created_at, updated_at"
+                        ") VALUES ('legacy-phone', 'Legacy Phone', 'authority', "
+                        "'active', '2026-11-29 00:00:00', '2026-11-29 00:00:00')"
+                    )
+                    connection.exec_driver_sql(
+                        "INSERT INTO distributed_devices ("
+                        "id, name, role, status, created_at, updated_at"
+                        ") VALUES ('legacy-worker', 'Legacy Worker', 'worker', "
+                        "'active', '2026-11-29 00:00:00', '2026-11-29 00:00:00')"
+                    )
+                    connection.exec_driver_sql(
+                        "INSERT INTO distributed_sessions ("
+                        "id, local_device_id, peer_device_id, send_key, receive_key, "
+                        "send_sequence, receive_sequence, created_at, expires_at, "
+                        "last_seen_at"
+                        ") VALUES ('legacy-session', 'legacy-phone', 'legacy-worker', "
+                        "x'00', x'00', 1, 2, '2026-11-29 00:00:00', "
+                        "'2026-12-29 00:00:00', '2026-11-29 00:00:00')"
+                    )
+                    connection.exec_driver_sql(
+                        "INSERT INTO distributed_sessions ("
+                        "id, local_device_id, peer_device_id, send_key, receive_key, "
+                        "send_sequence, receive_sequence, created_at, expires_at, "
+                        "last_seen_at"
+                        ") VALUES ('rotated-session', 'legacy-phone', 'legacy-worker', "
+                        "x'00', x'00', 3, 1, '2026-11-29 00:00:00', "
+                        "'2026-12-29 00:00:00', '2026-11-29 00:00:00')"
+                    )
+                    connection.exec_driver_sql(
+                        "INSERT INTO peer_cursors ("
+                        "local_device_id, peer_device_id, last_sequence, updated_at"
+                        ") VALUES ('legacy-phone', 'legacy-worker', 99, "
+                        "'2026-11-29 00:00:00')"
+                    )
+                source = source_directory / "0005_scope_peer_cursors_to_sessions.sql"
+                shutil.copyfile(source, migration_directory / source.name)
+                self.assertEqual(apply_migrations(engine, migration_directory), 1)
+                with engine.connect() as connection:
+                    rows = connection.exec_driver_sql(
+                        "SELECT session_id, last_sequence FROM peer_cursors "
+                        "ORDER BY session_id"
+                    ).all()
+                    versions = [
+                        int(version[0])
+                        for version in connection.exec_driver_sql(
+                            "SELECT version FROM schema_migrations ORDER BY version"
+                        ).all()
+                    ]
+                self.assertEqual(
+                    [tuple(row) for row in rows],
+                    [
+                        ("legacy-session", 2),
+                        ("rotated-session", 1),
+                    ],
+                )
+                self.assertEqual(versions, [1, 2, 3, 4, 5])
+                self.assertEqual(apply_migrations(engine, migration_directory), 0)
+            finally:
+                engine.dispose()
+
     def test_distribution_metadata_and_package_discovery_are_declared(self) -> None:
         metadata = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         build_system = metadata["build-system"]
@@ -384,6 +478,10 @@ class FoundationTests(unittest.TestCase):
         )
         self.assertIn(
             "pocketcloud/migrations/0004_backfill_worker_lease_epoch_watermarks.sql",
+            names,
+        )
+        self.assertIn(
+            "pocketcloud/migrations/0005_scope_peer_cursors_to_sessions.sql",
             names,
         )
         self.assertIn("pocketcloud = pocketcloud.cli:main", entry_points)

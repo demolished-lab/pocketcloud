@@ -291,7 +291,7 @@ def pending_session_envelopes(
     factory: sessionmaker[Session],
     session_id: str,
     *,
-    kind: str,
+    kind: str | None,
     event_types: tuple[str, ...] | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
@@ -330,7 +330,7 @@ def pending_session_envelopes(
             validated_event = validate_event_body(body)
             if envelope_kind != envelope_kind_for_event_body(validated_event):
                 raise ValueError("invalid_session_outbox_envelope")
-            if envelope_kind != kind:
+            if kind is not None and envelope_kind != kind:
                 break
             if (
                 event_types is not None

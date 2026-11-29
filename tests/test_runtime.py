@@ -45,11 +45,12 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.process: subprocess.Popen[bytes] | None = None
         self.log_path = Path(self.temporary.name) / "server.log"
         self.startup_overrides: dict[str, str] = {}
+        # unittest does not call tearDown when setUp fails. Register cleanup
+        # before startup so a failed launch cannot leave the Windows log handle
+        # (or a partially started server) holding the temporary directory open.
+        self.addCleanup(self.temporary.cleanup)
+        self.addCleanup(self._stop_server)
         self._start_server()
-
-    def tearDown(self) -> None:
-        self._stop_server()
-        self.temporary.cleanup()
 
     def _start_server(self) -> None:
         env = os.environ.copy()

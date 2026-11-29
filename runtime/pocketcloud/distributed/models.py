@@ -297,7 +297,10 @@ class PeerCursor(DistributedBase):
     __tablename__ = "peer_cursors"
     __table_args__ = (
         UniqueConstraint(
-            "local_device_id", "peer_device_id", name="uq_peer_cursor_pair"
+            "local_device_id",
+            "peer_device_id",
+            "session_id",
+            name="uq_peer_cursor_session",
         ),
     )
 
@@ -307,6 +310,9 @@ class PeerCursor(DistributedBase):
     )
     peer_device_id: Mapped[str] = mapped_column(
         ForeignKey("distributed_devices.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("distributed_sessions.id", ondelete="CASCADE"), nullable=False
     )
     last_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

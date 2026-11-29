@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import logging
 import os
 from contextlib import contextmanager
@@ -19,6 +18,20 @@ from pocketcloud.migrations import apply_migrations
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
 
+def _acquire_runtime_lock(descriptor: int) -> None:
+    """Take a non-blocking exclusive advisory lock; host runtime is POSIX-only."""
+    import fcntl
+
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_runtime_lock(descriptor: int) -> None:
+    """Release a host runtime advisory lock; host runtime is POSIX-only."""
+    import fcntl
+
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+
 @contextmanager
 def runtime_lock(settings: Settings) -> Iterator[None]:
     require_unprivileged()
@@ -29,13 +42,13 @@ def runtime_lock(settings: Settings) -> Iterator[None]:
     descriptor = os.open(lock_path, flags)
     try:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _acquire_runtime_lock(descriptor)
         except BlockingIOError as exc:
             raise RuntimeError("another PocketCloud runtime already owns this data directory") from exc
         yield
     finally:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            _release_runtime_lock(descriptor)
         finally:
             os.close(descriptor)
 

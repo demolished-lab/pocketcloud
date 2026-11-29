@@ -16,6 +16,12 @@ The first distributed vertical slice provides:
 - persistent authenticated session records, monotonic sequences, exact-envelope
   replay protection, leases, fencing epochs, heartbeats, contiguous
   checkpoints, and durable acknowledgements;
+- atomic inbound receipt and assignment/event application, including rollback of
+  receipt, inbox, domain state, and lease-watermark changes on failure;
+- durable per-job/per-worker lease-epoch watermarks, upgraded safely by
+  migration `0004`;
+- execution-time watermark validation and a locally applied reconciliation
+  marker as prerequisites for replacement execution;
 - durable quarantine for interrupted, expired, or authority-reconciled work,
   including protection against a stale executor overwriting the quarantine;
 - a deterministic `self_test.v1` handler and no arbitrary shell endpoint.

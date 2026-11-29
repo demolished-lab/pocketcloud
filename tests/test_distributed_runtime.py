@@ -269,6 +269,29 @@ class DistributedRuntimeTests(unittest.TestCase):
 
         return execute
 
+    def _next_authority_assignment(
+        self,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        envelopes = self.authority.pending_assignment_envelopes(
+            session_id=session_id or self.session_id,
+            limit=1,
+        )
+        self.assertEqual(len(envelopes), 1)
+        return envelopes[0]
+
+    def _next_authority_event(
+        self,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        envelopes = self.authority.pending_event_envelopes(
+            session_id=session_id or self.session_id,
+            limit=1,
+        )
+        self.assertEqual(len(envelopes), 1)
+        return envelopes[0]
+
     def _next_worker_event(
         self,
         expected_type: str,
@@ -618,7 +641,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         self.assertTrue(
             self.authority.store.expire_lease(job_id, now=issued + timedelta(seconds=120))
         )
-        second = self.authority.issue_assignment(
+        self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -626,13 +649,13 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=120),
         )
-        self.assertEqual(second["body"]["payload"]["lease_epoch"], 2)
+        state = self.authority.store.job_state(job_id)
+        self.assertEqual(state["lease_epoch"], 2)
         with self.authority_factory() as session:
             reconciliation = session.scalar(
                 select(DomainEvent).where(
                     DomainEvent.event_type == "assignment.reconciled",
-                    DomainEvent.aggregate_id
-                    == second["body"]["payload"]["assignment_id"],
+                    DomainEvent.aggregate_id == state["assignment_id"],
                 )
             )
             self.assertIsNotNone(reconciliation)
@@ -658,11 +681,18 @@ class DistributedRuntimeTests(unittest.TestCase):
             job_id=first_job,
             worker_id=self.worker_id,
         )
-        second = self.authority.issue_assignment(
+        second_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=second_job,
             worker_id=self.worker_id,
         )
+        self.assertEqual(second_head, first)
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(first["body"]["event_id"]),
+        )
+        second = self._next_authority_assignment()
+        self.assertNotEqual(second, first)
         with self.assertRaisesRegex(SessionError, "sequence_gap"):
             verify_in_session_for_test(self.worker.sessions, second)
         self.assertFalse(verify_in_session_for_test(self.worker.sessions, first).duplicate)
@@ -751,7 +781,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             ),
             [job_id],
         )
-        replacement = self.authority.issue_assignment(
+        self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -759,7 +789,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=5),
         )
-        self.assertEqual(replacement["body"]["payload"]["lease_epoch"], 2)
+        self.assertEqual(self.authority.store.job_state(job_id)["lease_epoch"], 2)
 
     def test_result_arriving_after_authority_expiry_is_fenced(self) -> None:
         job_id = self._schedule("distributed:late-result")
@@ -944,16 +974,19 @@ class DistributedRuntimeTests(unittest.TestCase):
         self.assertFalse(verify_in_session_for_test(self.worker.sessions, recovered_first[0]).duplicate)
 
         second_job = self._schedule("distributed:outbox-second")
-        second = self.authority.issue_assignment(
+        second_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=second_job,
             worker_id=self.worker_id,
         )
-        self.assertFalse(verify_in_session_for_test(self.worker.sessions, second).duplicate)
+        self.assertEqual(second_head, first)
         self.authority.confirm_event_published(
             self.session_id,
             str(first["body"]["event_id"]),
         )
+        second = self._next_authority_assignment()
+        self.assertNotEqual(second, first)
+        self.assertFalse(verify_in_session_for_test(self.worker.sessions, second).duplicate)
         self.assertEqual(
             self.authority.pending_assignment_envelopes(
                 session_id=self.session_id,
@@ -1388,7 +1421,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 now=issued + timedelta(seconds=5),
             )
         )
-        replacement = self.authority.issue_assignment(
+        stream_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -1396,6 +1429,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=5),
         )
+        self.assertEqual(stream_head["body"]["event_type"], "assignment.expired")
         authority_events = self.authority.pending_event_envelopes(
             session_id=self.session_id,
             limit=1,
@@ -1433,7 +1467,9 @@ class DistributedRuntimeTests(unittest.TestCase):
         pending_assignments = self.authority.pending_assignment_envelopes(
             session_id=self.session_id
         )
-        self.assertEqual(pending_assignments, [replacement])
+        self.assertEqual(len(pending_assignments), 1)
+        replacement = pending_assignments[0]
+        self.assertEqual(replacement["body"]["payload"]["lease_epoch"], 2)
 
     def test_reconciliation_persists_highest_observed_lease_watermark(
         self,
@@ -1459,7 +1495,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 now=issued + timedelta(seconds=120),
             )
         )
-        replacement = self.authority.issue_assignment(
+        stream_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -1467,6 +1503,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=120),
         )
+        self.assertEqual(stream_head["body"]["event_type"], "assignment.expired")
         expiry = self.authority.pending_event_envelopes(
             session_id=self.session_id,
             limit=1,
@@ -1487,6 +1524,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             self.session_id,
             str(reconciliation["body"]["event_id"]),
         )
+        replacement = self._next_authority_assignment()
 
         with self.worker_factory() as session:
             watermark = session.get(
@@ -1534,7 +1572,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 now=issued + timedelta(seconds=120),
             )
         )
-        replacement = self.authority.issue_assignment(
+        stream_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -1542,6 +1580,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=120),
         )
+        self.assertEqual(stream_head["body"]["event_type"], "assignment.expired")
         expiry = self.authority.pending_event_envelopes(
             session_id=self.session_id,
             limit=1,
@@ -1562,6 +1601,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             self.session_id,
             str(reconciliation["body"]["event_id"]),
         )
+        replacement = self._next_authority_assignment()
 
         forged_body = dict(replacement["body"])
         forged_payload = dict(forged_body["payload"])
@@ -1714,7 +1754,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 now=issued + timedelta(seconds=120),
             )
         )
-        replacement = self.authority.issue_assignment(
+        stream_head = self.authority.issue_assignment(
             session_id=second_session,
             job_id=job_id,
             worker_id=second_worker_id,
@@ -1722,6 +1762,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=120),
         )
+        self.assertEqual(stream_head["body"]["event_type"], "assignment.reconciled")
         reconciliation = self.authority.pending_event_envelopes(
             session_id=second_session,
             limit=1,
@@ -1733,6 +1774,11 @@ class DistributedRuntimeTests(unittest.TestCase):
         self.assertTrue(
             second_worker.apply_authority_event(reconciliation)["accepted"]
         )
+        self.authority.confirm_event_published(
+            second_session,
+            str(reconciliation["body"]["event_id"]),
+        )
+        replacement = self._next_authority_assignment(session_id=second_session)
         with second_factory() as session:
             watermark = session.get(
                 WorkerLeaseEpochWatermark,
@@ -2079,11 +2125,17 @@ class DistributedRuntimeTests(unittest.TestCase):
                 self.worker.accept_assignment(first, self._executor([]))
 
         second_job_id = self._schedule("distributed:atomic-assignment-second")
-        second = self.authority.issue_assignment(
+        second_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=second_job_id,
             worker_id=self.worker_id,
         )
+        self.assertEqual(second_head, first)
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(first["body"]["event_id"]),
+        )
+        second = self._next_authority_assignment()
         with self.assertRaisesRegex(SessionError, "session_sequence_gap"):
             self.worker.accept_assignment(second, self._executor([]))
 
@@ -2419,7 +2471,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 now=issued + timedelta(seconds=5),
             )
         )
-        replacement = self.authority.issue_assignment(
+        stream_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -2427,6 +2479,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=5),
         )
+        self.assertEqual(stream_head["body"]["event_type"], "assignment.expired")
         expiry = self.authority.pending_event_envelopes(
             session_id=self.session_id,
             limit=1,
@@ -2443,6 +2496,11 @@ class DistributedRuntimeTests(unittest.TestCase):
         self.assertTrue(
             self.worker.apply_authority_event(reconciliation)["accepted"]
         )
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(reconciliation["body"]["event_id"]),
+        )
+        replacement = self._next_authority_assignment()
         self.worker.store.accept_assignment(replacement["body"])
 
         with self.worker_factory.begin() as session:
@@ -2726,7 +2784,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 now=issued + timedelta(seconds=5),
             )
         )
-        replacement = self.authority.issue_assignment(
+        stream_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -2734,6 +2792,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=5),
         )
+        self.assertEqual(stream_head["body"]["event_type"], "assignment.expired")
 
         expiry = self.authority.pending_event_envelopes(
             session_id=self.session_id,
@@ -2758,7 +2817,8 @@ class DistributedRuntimeTests(unittest.TestCase):
         pending_replacement = self.authority.pending_assignment_envelopes(
             session_id=self.session_id
         )
-        self.assertEqual(pending_replacement, [replacement])
+        self.assertEqual(len(pending_replacement), 1)
+        replacement = pending_replacement[0]
 
         envelopes = [first, expiry, reconciliation, replacement]
         self.assertEqual(
@@ -2793,9 +2853,7 @@ class DistributedRuntimeTests(unittest.TestCase):
         self.assertTrue(accepted["accepted"])
         self.assertEqual(len(calls), 1)
 
-    def test_rotated_session_preserves_expiry_reconciliation_replacement_order(
-        self,
-    ) -> None:
+    def test_rotated_session_replays_applied_original_before_expiry(self) -> None:
         rotated_session_id = establish_session_pair(
             self.authority_factory,
             self.worker_factory,
@@ -2821,13 +2879,14 @@ class DistributedRuntimeTests(unittest.TestCase):
             self.session_id,
             str(first["body"]["event_id"]),
         )
-        self.assertTrue(
+        with self.authority_factory() as session:
+            self.assertTrue(
             self.authority.store.expire_lease(
                 job_id,
                 now=issued + timedelta(seconds=5),
             )
         )
-        replacement = self.authority.issue_assignment(
+        stream_head = self.authority.issue_assignment(
             session_id=rotated_session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -2835,7 +2894,18 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=5),
         )
+        self.assertEqual(
+            stream_head["body"]["event_type"], "assignment.issued"
+        )
+        self.assertEqual(stream_head["body"], first["body"])
 
+        replayed_original = self._next_authority_assignment(
+            session_id=rotated_session_id
+        )
+        self.authority.confirm_event_published(
+            rotated_session_id,
+            str(replayed_original["body"]["event_id"]),
+        )
         expiry = self.authority.pending_event_envelopes(
             session_id=rotated_session_id,
             limit=1,
@@ -2859,19 +2929,35 @@ class DistributedRuntimeTests(unittest.TestCase):
         pending_replacement = self.authority.pending_assignment_envelopes(
             session_id=rotated_session_id
         )
-        self.assertEqual(pending_replacement, [replacement])
+        self.assertEqual(len(pending_replacement), 1)
+        replacement = pending_replacement[0]
+        with self.authority_factory() as session:
+            self.assertEqual(
+                session.query(DomainEvent)
+                .filter(DomainEvent.event_id == str(first["body"]["event_id"]))
+                .count(),
+                1,
+            )
 
-        ordered = [expiry, reconciliation, replacement]
+        ordered = [replayed_original, expiry, reconciliation, replacement]
         self.assertEqual(
             [int(envelope["sequence"]) for envelope in ordered],
-            [1, 2, 3],
+            [1, 2, 3, 4],
         )
         self.assertEqual(
             [int(envelope["body"]["origin_sequence"]) for envelope in ordered],
             sorted(
-                int(envelope["body"]["origin_sequence"]) for envelope in ordered
+                int(envelope["body"]["origin_sequence"])
+                for envelope in ordered
             ),
         )
+        replayed = self.worker.accept_assignment(
+            replayed_original,
+            self._executor([]),
+        )
+        self.assertTrue(replayed["accepted"])
+        self.assertTrue(replayed["duplicate"])
+        self.assertFalse(replayed["executed"])
         self.assertTrue(self.worker.apply_authority_event(expiry)["accepted"])
         self.assertTrue(
             self.worker.apply_authority_event(reconciliation)["accepted"]
@@ -2883,6 +2969,232 @@ class DistributedRuntimeTests(unittest.TestCase):
         )
         self.assertTrue(accepted["accepted"])
         self.assertEqual(len(calls), 1)
+
+    def test_rotated_session_carries_undelivered_original_before_expiry(
+        self,
+    ) -> None:
+        rotated_session_id = establish_session_pair(
+            self.authority_factory,
+            self.worker_factory,
+            authority_device_id=self.authority_id,
+            authority_name="Test Phone",
+            worker_device_id=self.worker_id,
+            worker_name="Test Laptop",
+            authority_handlers=("self_test.v1",),
+            worker_handlers=("self_test.v1",),
+        )
+        job_id = self._schedule("distributed:rotated-undelivered")
+        issued = datetime.now(UTC)
+        first = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            lease_seconds=1,
+            now=issued,
+        )
+        with self.authority_factory() as session:
+            original_routes = session.query(SessionOutbox).filter(
+                SessionOutbox.event_id
+                == str(first["body"]["event_id"])
+            ).count()
+            self.assertEqual(original_routes, 1)
+        self.assertTrue(
+            self.authority.store.expire_lease(
+                job_id,
+                now=issued + timedelta(seconds=5),
+            )
+        )
+        stream_head = self.authority.issue_assignment(
+            session_id=rotated_session_id,
+            job_id=job_id,
+            worker_id=self.worker_id,
+            lease_seconds=60,
+            allow_reconciliation=True,
+            now=issued + timedelta(seconds=5),
+        )
+        self.assertEqual(stream_head["body"], first["body"])
+        self.assertEqual(int(stream_head["sequence"]), 1)
+
+        replayed_original = self._next_authority_assignment(
+            session_id=rotated_session_id
+        )
+        self.authority.confirm_event_published(
+            rotated_session_id,
+            str(replayed_original["body"]["event_id"]),
+        )
+        expiry = self._next_authority_event(rotated_session_id)
+        self.assertEqual(expiry["body"]["event_type"], "assignment.expired")
+        self.authority.confirm_event_published(
+            rotated_session_id,
+            str(expiry["body"]["event_id"]),
+        )
+        reconciliation = self._next_authority_event(rotated_session_id)
+        self.assertEqual(
+            reconciliation["body"]["event_type"], "assignment.reconciled"
+        )
+        self.authority.confirm_event_published(
+            rotated_session_id,
+            str(reconciliation["body"]["event_id"]),
+        )
+        replacement = self._next_authority_assignment(
+            session_id=rotated_session_id
+        )
+        with self.authority_factory() as session:
+            self.assertEqual(
+                session.query(DomainEvent).filter(
+                    DomainEvent.event_id
+                    == str(first["body"]["event_id"])
+                ).count(),
+                1,
+            )
+            self.assertEqual(
+                session.query(SessionOutbox).filter(
+                    SessionOutbox.event_id
+                    == str(first["body"]["event_id"])
+                ).count(),
+                2,
+            )
+        self.assertEqual(
+            [
+                int(replayed_original["sequence"]),
+                int(expiry["sequence"]),
+                int(reconciliation["sequence"]),
+                int(replacement["sequence"]),
+            ],
+            [1, 2, 3, 4],
+        )
+        self.assertEqual(
+            [
+                int(replayed_original["body"]["origin_sequence"]),
+                int(expiry["body"]["origin_sequence"]),
+                int(reconciliation["body"]["origin_sequence"]),
+                int(replacement["body"]["origin_sequence"]),
+            ],
+            sorted(
+                int(envelope["body"]["origin_sequence"])
+                for envelope in (
+                    replayed_original,
+                    expiry,
+                    reconciliation,
+                    replacement,
+                )
+            ),
+        )
+
+        calls: list[str] = []
+        replayed = self.worker.accept_assignment(
+            replayed_original,
+            self._executor(calls),
+        )
+        self.assertTrue(replayed["accepted"])
+        self.assertFalse(replayed["duplicate"])
+        self.assertTrue(replayed["executed"])
+        self.assertEqual(len(calls), 1)
+        first_assignment_id = str(first["body"]["payload"]["assignment_id"])
+        with self.worker_factory() as session:
+            watermark = session.get(
+                WorkerLeaseEpochWatermark,
+                (job_id, self.worker_id),
+            )
+            self.assertIsNotNone(watermark)
+            self.assertEqual(watermark.highest_lease_epoch, 1)
+            self.assertEqual(watermark.assignment_id, first_assignment_id)
+        self.assertEqual(
+            self.worker.store.attempt_state(first_assignment_id)["status"],
+            "completed",
+        )
+
+        self.assertTrue(self.worker.apply_authority_event(expiry)["accepted"])
+        self.assertEqual(
+            self.worker.store.attempt_state(first_assignment_id)["status"],
+            "needs_reconciliation",
+        )
+        self.assertTrue(
+            self.worker.apply_authority_event(reconciliation)["accepted"]
+        )
+        accepted = self.worker.accept_assignment(
+            replacement,
+            self._executor(calls),
+        )
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(len(calls), 2)
+
+    def test_rotated_session_rejects_historical_carry_behind_later_origin(
+        self,
+    ) -> None:
+        rotated_session_id = establish_session_pair(
+            self.authority_factory,
+            self.worker_factory,
+            authority_device_id=self.authority_id,
+            authority_name="Test Phone",
+            worker_device_id=self.worker_id,
+            worker_name="Test Laptop",
+            authority_handlers=("self_test.v1",),
+            worker_handlers=("self_test.v1",),
+        )
+        first_job_id = self._schedule("distributed:history-first")
+        second_job_id = self._schedule("distributed:history-second")
+        issued = datetime.now(UTC)
+        first = self.authority.issue_assignment(
+            session_id=self.session_id,
+            job_id=first_job_id,
+            worker_id=self.worker_id,
+            lease_seconds=1,
+            now=issued,
+        )
+        later = self.authority.issue_assignment(
+            session_id=rotated_session_id,
+            job_id=second_job_id,
+            worker_id=self.worker_id,
+            lease_seconds=60,
+            now=issued,
+        )
+        self.assertTrue(
+            self.authority.store.expire_lease(
+                first_job_id,
+                now=issued + timedelta(seconds=5),
+            )
+        )
+        with self.authority_factory() as session:
+            before_routes = session.query(SessionOutbox).count()
+            distributed_session = session.get(
+                DistributedSession, rotated_session_id
+            )
+            self.assertIsNotNone(distributed_session)
+            before_send_sequence = int(distributed_session.send_sequence)
+        with self.assertRaisesRegex(
+            AuthorityError,
+            "reconciliation_history_unreplayable",
+        ):
+            self.authority.issue_assignment(
+                session_id=rotated_session_id,
+                job_id=first_job_id,
+                worker_id=self.worker_id,
+                lease_seconds=60,
+                allow_reconciliation=True,
+                now=issued + timedelta(seconds=5),
+            )
+        with self.authority_factory() as session:
+            self.assertEqual(
+                session.query(SessionOutbox).count(), before_routes
+            )
+            distributed_session = session.get(
+                DistributedSession, rotated_session_id
+            )
+            self.assertIsNotNone(distributed_session)
+            self.assertEqual(
+                int(distributed_session.send_sequence),
+                before_send_sequence,
+            )
+        self.assertEqual(
+            self.authority.store.job_state(first_job_id)["status"],
+            "needs_reconciliation",
+        )
+        self.assertEqual(
+            self.authority.store.job_state(first_job_id)["lease_epoch"],
+            1,
+        )
+        self.assertEqual(later["body"]["event_type"], "assignment.issued")
 
     def test_authenticated_reconciliation_must_be_applied_before_replacement(
         self,
@@ -2908,7 +3220,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 now=issued + timedelta(seconds=5),
             )
         )
-        replacement = self.authority.issue_assignment(
+        stream_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -2916,6 +3228,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=5),
         )
+        self.assertEqual(stream_head["body"]["event_type"], "assignment.expired")
         expiry = self.authority.pending_event_envelopes(
             session_id=self.session_id,
             limit=1,
@@ -2932,6 +3245,11 @@ class DistributedRuntimeTests(unittest.TestCase):
         # Authenticate both safety events, but deliberately do not apply them.
         # The replacement is then authenticated as well; the store gate must
         # still prevent overlapping old and new executors.
+        self.authority.confirm_event_published(
+            self.session_id,
+            str(reconciliation["body"]["event_id"]),
+        )
+        replacement = self._next_authority_assignment()
         verify_in_session_for_test(self.worker.sessions, expiry)
         verify_in_session_for_test(self.worker.sessions, reconciliation)
         calls: list[str] = []
@@ -3169,7 +3487,12 @@ class DistributedRuntimeTests(unittest.TestCase):
         ) -> dict[str, object]:
             nonlocal calls
             calls += 1
-            if calls == 2:
+            body = kwargs["body"]
+            self.assertIsInstance(body, dict)
+            if (
+                body["event_type"] == "assignment.issued"
+                and body["aggregate_version"] == 2
+            ):
                 raise RuntimeError("injected_replacement_envelope_failure")
             return original(manager, session, **kwargs)
 
@@ -3216,7 +3539,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             state["assignment_id"], first["body"]["payload"]["assignment_id"]
         )
 
-        replacement = self.authority.issue_assignment(
+        stream_head = self.authority.issue_assignment(
             session_id=self.session_id,
             job_id=job_id,
             worker_id=self.worker_id,
@@ -3224,7 +3547,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             allow_reconciliation=True,
             now=issued + timedelta(seconds=5),
         )
-        self.assertEqual(replacement["body"]["payload"]["lease_epoch"], 2)
+        self.assertEqual(stream_head["body"]["event_type"], "assignment.expired")
         with self.authority_factory() as session:
             expiry = session.scalar(
                 select(DomainEvent).where(
@@ -3253,7 +3576,9 @@ class DistributedRuntimeTests(unittest.TestCase):
         pending_assignment = self.authority.pending_assignment_envelopes(
             session_id=self.session_id
         )
-        self.assertEqual(pending_assignment, [replacement])
+        self.assertEqual(len(pending_assignment), 1)
+        replacement = pending_assignment[0]
+        self.assertEqual(replacement["body"]["payload"]["lease_epoch"], 2)
         self.assertEqual(
             int(replacement["sequence"]), before_send_sequence + 2
         )

@@ -62,7 +62,7 @@
 
 ## D-016 — Durable sessions, fenced leases, and explicit reconciliation
 
-**Status:** Accepted and implemented in the platform-neutral host slice. Paired peers use directional HMAC session credentials, monotonic per-direction sequences, and a durable replay ledger. Every assignment has a lease ID and monotonically increasing fencing epoch. A stale epoch cannot commit a result. Uncertain interrupted work is quarantined as `needs_reconciliation`; it is not replayed blindly. Delivery remains at-least-once and never claims universal exactly-once effects.
+**Status:** Accepted and implemented in the platform-neutral host slice. Paired peers use directional HMAC session credentials, monotonic per-direction sequences, and a durable replay ledger. Every assignment has a lease ID and monotonically increasing fencing epoch. Each worker durably records the highest lease epoch it has committed for a job and binds that watermark to the exact assignment and lease. A stale epoch cannot commit a result, and a replacement cannot execute until its prior attempt has been durably reconciled and quarantined locally. Uncertain interrupted work is quarantined as `needs_reconciliation`; it is not replayed blindly. Expiry, reconciliation, and replacement preserve causal order, including across session rotation. Delivery remains at-least-once and never claims universal exactly-once effects.
 
 ## D-017 — Android autonomy is bounded by Android
 
@@ -82,7 +82,7 @@
 
 ## D-021 — Assignment state, event, and exact envelope are one transaction
 
-**Status:** Accepted and implemented. An issued lease, its domain event, and its exact persisted session envelope commit together. A failure may not leave an assignment event that recovery later sends with the wrong envelope kind. Session replay identity covers the complete authenticated envelope, not only the body, so sequence reuse with a different kind or timestamp is rejected.
+**Status:** Accepted and implemented. On the outbound path, an issued lease, its domain event, and its exact persisted session envelope commit together. On the inbound path, session verification/receipt advancement and the corresponding event or assignment application also commit in one caller-owned transaction. A failure may not leave an assignment event that recovery later sends with the wrong envelope kind, consume an authenticated stream head without applying its payload, or partially advance a worker's lease watermark. Session replay identity covers the complete authenticated envelope, not only the body, so sequence reuse with a different kind or timestamp is rejected. Detached signing and detached receipt advancement are forbidden.
 
 ## D-022 — Assignment aggregates use lease generations; origin sequences order events
 
@@ -90,8 +90,20 @@
 
 ## D-023 — Uncertainty, expiry, reconciliation, and checkpoints fail closed
 
-**Status:** Accepted and implemented. Stage 1 startup reconciliation does not resurrect distributed pending work. Lease expiry first persists `needs_reconciliation`; a replacement requires an explicit reconciliation decision and a higher epoch. Expiry/reconciliation quarantine the worker attempt, a stale executor cannot overwrite that quarantine, heartbeat extends the worker-local lease, and checkpoint sequences must be contiguous.
+**Status:** Accepted and implemented. Stage 1 startup reconciliation does not resurrect distributed pending work. Lease expiry first persists `needs_reconciliation`; a replacement requires an explicit reconciliation decision and a higher epoch. Expiry/reconciliation quarantine the worker attempt, a stale executor cannot overwrite that quarantine, heartbeat extends the worker-local lease, and checkpoint sequences must be contiguous. Immediately before execution, the worker revalidates the exact durable lease watermark and requires the matching reconciliation event and inbox marker to have been applied locally.
 
 ## D-024 — SQLite write intent is explicit
 
 **Status:** Accepted and implemented. Read-only SQLAlchemy sessions use deferred transactions and may remain concurrent. Explicit write transactions acquire SQLite's writer reservation before their first read, preventing the read-then-write upgrade deadlock that SQLite cannot resolve with its busy timeout. The shared database remains device-local; this does not introduce a network or shared-SQLite database.
+
+## D-025 — Inbound session receipt and payload application are atomic
+
+**Status:** Accepted and implemented. The authenticated envelope, session receipt/cursor, sequence head, inbox row, domain or assignment state, and any worker lease-watermark change are applied in one caller-owned SQLite transaction. A failed application rolls them back together, leaving the exact envelope available for retry. Exact session-envelope replay is reported independently from an already-applied domain event or non-executed duplicate assignment.
+
+## D-026 — Worker lease watermarks survive upgrades
+
+**Status:** Accepted and implemented. Migration `0003` creates the durable per-job/per-worker lease-epoch watermark table. Immutable migration `0004` backfills watermarks from existing worker attempts without lowering a newer committed value. Rejected applications roll the watermark back, and execution fails closed unless its durable watermark exactly matches the current assignment and lease.
+
+## D-027 — Failover and outbox delivery preserve causal order
+
+**Status:** Accepted and implemented. Expiry, reconciliation, and replacement remain ordered by the authority's origin sequence and session stream even when credentials rotate. A cold or rollback-journal outbox may apply a delivery filter only after an earlier routable envelope has been delivered; it may not skip that envelope. These rules preserve causal failover state without claiming a production transport or bounded replay-resynchronization implementation.
